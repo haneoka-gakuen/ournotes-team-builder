@@ -1782,7 +1782,7 @@ fn shared_hit(
             let direct=if battle {master::number(&settlement["rewardSum"],0.0)/count} else {master::number(&d["directMean"],0.0)};
             let cp=if battle {master::number(&settlement["cpSum"],0.0)/count} else {master::number(&d["challengePoints"],0.0)};
             let mean=if goal["rewardPlan"].is_object() {0.0} else if battle {master::number(&settlement["comparisonSum"],child.key*count)/count/master::number(&goal["cpExchange"]["denominator"],1.0)} else {master::number(&d["mean"],child.key)/master::number(&goal["cpExchange"]["denominator"],1.0)};
-            row["event"]=json!({"mean":mean,"bonusPercent":master::number(&d["bonus"],0.0)/100.0,"challengePoints":cp,"directMean":direct,"otherMean":if battle {&settlement["otherMean"]} else {&d["otherMean"]},"perPlayMin":if battle {&settlement["directMin"]} else {&d["directMin"]},"perPlayMax":if battle {&settlement["directMax"]} else {&d["directMax"]}});
+            row["event"]=json!({"mean":mean,"bonusPercent":master::number(&d["bonus"],0.0)/100.0,"challengePoints":cp,"directMean":direct,"otherMean":if battle {&settlement["otherMean"]} else {&d["otherMean"]},"perPlayMin":if battle {&settlement["directMin"]} else {&d["directMin"]},"perPlayMax":if battle {&settlement["directMax"]} else {&d["directMax"]},"rankPayouts":if battle {&settlement["rankPayouts"]} else {&d["rankPayouts"]}});
             if battle { row["score"]["ranks"]=settlement["ranks"].clone(); }
             crate::reward_plan::decorate(&mut row,d);
         }

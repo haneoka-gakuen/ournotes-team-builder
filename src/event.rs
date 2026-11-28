@@ -1951,6 +1951,8 @@ impl Objective for EventObjective {
             key_min = key_min.min(key);
             key_max = key_max.max(key);
         }
+        // Each rank's payout lets a reader price strategies that keep only some ranks, such as restarting below one.
+        let rank_payouts: BTreeMap<_, _> = payouts.iter().map(|(&rank, payout)| (rank, [payout.3, payout.4, payout.2])).collect();
         let ranks: BTreeMap<_, _> = payouts.into_iter().map(|(rank, payout)| (rank, payout.0)).collect();
         let count = order_ranks.len() as f64;
         let mean = (total / count).clamp(
@@ -1958,7 +1960,7 @@ impl Objective for EventObjective {
             per_order.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         );
         let other_mean = (other_sum / count).clamp(other_min, other_max);
-        let mut detail = json!({"scores":scores.as_deref(),"perOrder":per_order,"mean":mean,"bonus":bonus,"ranks":ranks,"rewardSum":reward_sum,"comparisonSum":total,"directMin":direct_min,"directMax":direct_max,"directMean":reward_sum/count,"otherMean":other_mean,"challengePoints":cp/count});
+        let mut detail = json!({"scores":scores.as_deref(),"perOrder":per_order,"mean":mean,"bonus":bonus,"ranks":ranks,"rewardSum":reward_sum,"comparisonSum":total,"directMin":direct_min,"directMax":direct_max,"directMean":reward_sum/count,"otherMean":other_mean,"challengePoints":cp/count,"rankPayouts":rank_payouts});
         if let Some((_, low, high)) = certificate {
             detail["pendingScores"] = json!(true);
             detail["rankCertificate"] = json!({"ranks":detail["ranks"],"orders":order_ranks.len(),"scoreLow":low,"scoreHigh":high});

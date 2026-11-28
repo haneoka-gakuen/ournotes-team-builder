@@ -10937,7 +10937,12 @@ impl<'a> RewardObjective<'a> {
             min_order,
             max_order,
         };
-        let settlement = json!({"otherMean":other_sum/observations as f64,"rewardSum":reward_sum,"comparisonSum":comparison_sum,"cpSum":cp_sum,"observations":observations,"directMin":direct_min,"directMax":direct_max,"ranks":ranks,"mean":comparison_sum/observations as f64});
+        // Each sampled rank's payout, so a reader can price keeping only some ranks.
+        let rank_payouts: BTreeMap<i32, [f64; 3]> = ranks
+            .keys()
+            .map(|&rank| (rank, [self.direct(bonus, rank), self.other(other_bonus, rank), self.route.cp(rank)]))
+            .collect();
+        let settlement = json!({"otherMean":other_sum/observations as f64,"rewardSum":reward_sum,"comparisonSum":comparison_sum,"cpSum":cp_sum,"observations":observations,"directMin":direct_min,"directMax":direct_max,"ranks":ranks,"rankPayouts":rank_payouts,"mean":comparison_sum/observations as f64});
         let baseline_rate = if just.eligible > 0 {
             Some(just.baseline as f64 / just.eligible as f64)
         } else {

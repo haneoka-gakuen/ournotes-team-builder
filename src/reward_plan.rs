@@ -49,7 +49,45 @@ pub(crate) struct AutoCp {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Aggregation { #[default] Mean, Max, Min }
+pub(crate) enum Aggregation {
+    #[default]
+    Mean,
+    Max,
+    Min,
+    /// A play left before its result is refunded, so plays below a rank are restarted:
+    /// the mean over the skill orders that reach the rank.
+    Restart,
+}
+
+/// Plays started until one reaches a rank; without a rank, the highest rank reached often enough.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Restart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i32>,
+    /// Percent of plays that must reach the automatic rank.
+    #[serde(default = "Restart::default_chance")]
+    pub chance: u32,
+}
+impl Restart {
+    fn default_chance() -> u32 { 25 }
+    /// The rank kept and the share of plays reaching it, from `(rank, count)` rows.
+    pub(crate) fn rank(&self, rows: &[(i32, u64)]) -> Option<i32> {
+        let total: u64 = rows.iter().map(|&(_, count)| count).sum();
+        if total == 0 { return None; }
+        if let Some(rank) = self.rank {
+            return rows.iter().any(|&(at, count)| at >= rank && count > 0).then_some(rank);
+        }
+        let mut sorted = rows.to_vec();
+        sorted.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut reached = 0u64;
+        for (rank, count) in sorted {
+            reached += count;
+            if reached * 100 >= total * self.chance as u64 { return Some(rank); }
+        }
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -70,6 +108,8 @@ pub(crate) struct Plan {
     pub tie_break: Option<TieBreak>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_cp: Option<AutoCp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
 }
 impl Plan {
     pub(crate) fn power_tie(&self) -> bool { self.tie_break.is_some() }
@@ -78,6 +118,13 @@ impl Plan {
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         let plan: Self = serde_json::from_value(value.clone()).map_err(|_| "reward-plan-format")?;
         if plan.minimum_rank.is_some_and(|rank| !(2..=7).contains(&rank)) { return Err("reward-plan-rank".into()); }
+        if (plan.criterion == Aggregation::Restart) != plan.restart.is_some()
+            || plan.restart.is_some_and(|restart| {
+                restart.rank.is_some_and(|rank| !(2..=7).contains(&rank)) || !(1..=100).contains(&restart.chance)
+            })
+        {
+            return Err("reward-plan-restart".into());
+        }
         if plan.unit == 0
             || plan.unit > 1_000_000_000
             || plan.levels.is_empty()
@@ -758,15 +805,20 @@ impl<'a> Ranked<'a> {
                 .reward_units(bonuses[0], bonuses[1], self.context.skip_rank)
                 .map(|value| Fraction::new(value, 10_000))
         } else if let Some(rows) = ranks.filter(|rows| rows.iter().any(|&(_, count)| count > 0)) {
+            let restart = self.context.plan.restart.map(|restart| restart.rank(&rows));
             let mut totals = [0i128; 3];
             let mut observations = 0i128;
             let mut maximum: Option<(Vec<Fraction>, [i128; 3], i32)> = None;
-            for (rank, count) in rows {
+            for (rank, count) in rows.iter().copied().filter(|&(rank, _)| match restart {
+                Some(Some(kept)) => rank >= kept,
+                Some(None) => false,
+                None => true,
+            }) {
                 let units = self
                     .context
                     .route
                     .reward_units(bonuses[0], bonuses[1], rank);
-                if count > 0 && self.context.plan.criterion != Aggregation::Mean {
+                if count > 0 && matches!(self.context.plan.criterion, Aggregation::Max | Aggregation::Min) {
                     let rank_values = units.map(|value| Fraction::new(value, 10_000));
                     let key = self.context.plan.rank(&rank_values);
                     if maximum.as_ref().is_none_or(|old| if self.context.plan.criterion == Aggregation::Min { key < old.0 } else { key > old.0 }) { maximum = Some((key, units, rank)); }
@@ -779,7 +831,16 @@ impl<'a> Ranked<'a> {
             if let Some((_, values, rank)) = maximum {
                 exact.detail["rewardRank"] = json!(rank);
                 values.map(|value| Fraction::new(value, 10_000))
-            } else { totals.map(|total| Fraction::new(total, observations * 10_000)) }
+            } else if observations == 0 {
+                // No skill order reaches the rank: nothing is ever completed.
+                [Fraction::new(0, 1), Fraction::new(0, 1), Fraction::new(0, 1)]
+            } else {
+                if let Some(Some(rank)) = restart {
+                    let total: u64 = rows.iter().map(|&(_, count)| count).sum();
+                    exact.detail["restart"] = json!({ "rank": rank, "chance": observations as f64 / total as f64 });
+                }
+                totals.map(|total| Fraction::new(total, observations * 10_000))
+            }
         } else {
             if self.context.plan.criterion != Aggregation::Mean { return Err("reward-plan-ranks".into()); }
             let (direct, other, cp) = if gekiso {
@@ -1076,7 +1137,8 @@ impl Objective for Ranked<'_> {
                 .exchange_snap_equivalent(member, a, b)
     }
     fn numeric_member_dominance(&mut self, better: usize, worse: usize, delta: f64) -> bool {
-        if self.context.plan.criterion == Aggregation::Min || self.context.plan.minimum_rank.is_some() { return false; }
+        // A stronger member can lower the mean over the orders that reach a rank.
+        if matches!(self.context.plan.criterion, Aggregation::Min | Aggregation::Restart) || self.context.plan.minimum_rank.is_some() { return false; }
         [Metric::Points, Metric::Items]
             .iter()
             .enumerate()
@@ -1096,7 +1158,8 @@ impl Objective for Ranked<'_> {
         worse: i32,
         delta: f64,
     ) -> bool {
-        if self.context.plan.criterion == Aggregation::Min || self.context.plan.minimum_rank.is_some() { return false; }
+        // A stronger member can lower the mean over the orders that reach a rank.
+        if matches!(self.context.plan.criterion, Aggregation::Min | Aggregation::Restart) || self.context.plan.minimum_rank.is_some() { return false; }
         [Metric::Points, Metric::Items]
             .iter()
             .enumerate()
@@ -1493,4 +1556,21 @@ pub(crate) fn decorate(value: &mut Value, detail: &Value) {
     value["event"]["rewardPlan"] = detail["rewardPlan"].clone();
     value["event"]["mean"] = detail["planMean"].clone();
     if !detail["rewardRank"].is_null() { value["event"]["rewardRank"] = detail["rewardRank"].clone(); }
+    if !detail["restart"].is_null() { value["event"]["restart"] = detail["restart"].clone(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Restart;
+
+    #[test]
+    fn automatic_restart_keeps_the_highest_rank_reached_often_enough() {
+        let rows = [(7, 1), (6, 30), (5, 89)];
+        assert_eq!(Restart { rank: None, chance: 25 }.rank(&rows), Some(6));
+        // One order in 120 is under 1%: never the automatic rank.
+        assert_eq!(Restart { rank: None, chance: 1 }.rank(&rows), Some(6));
+        assert_eq!(Restart { rank: None, chance: 100 }.rank(&rows), Some(5));
+        assert_eq!(Restart { rank: Some(7), chance: 25 }.rank(&rows), Some(7));
+        assert_eq!(Restart { rank: Some(7), chance: 25 }.rank(&[(6, 120)]), None);
+    }
 }

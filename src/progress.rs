@@ -188,7 +188,7 @@ fn hit_json(state: &State, hit: &Hit) -> Value {
         value["score"]["ranks"] = d["ranks"].clone();
         let count = master::number(&d["observations"], 1.0);
         let cp = master::number(&d["cpSum"], 0.0) / count;
-        value["event"] = json!({"mean":master::number(&d["mean"],0.0)/denominator,"bonusPercent":master::number(&detail["bonus"],0.0)/100.0,"challengePoints":cp,"perPlayMin":d["directMin"],"perPlayMax":d["directMax"],"rewardSum":d["rewardSum"],"comparisonSum":d["comparisonSum"],"orders":d["observations"],"directMean":master::number(&d["rewardSum"],0.0)/count,"otherMean":d["otherMean"],"convertedMean":cp*numerator/denominator});
+        value["event"] = json!({"mean":master::number(&d["mean"],0.0)/denominator,"bonusPercent":master::number(&detail["bonus"],0.0)/100.0,"challengePoints":cp,"perPlayMin":d["directMin"],"perPlayMax":d["directMax"],"rewardSum":d["rewardSum"],"comparisonSum":d["comparisonSum"],"orders":d["observations"],"directMean":master::number(&d["rewardSum"],0.0)/count,"otherMean":d["otherMean"],"rankPayouts":d["rankPayouts"],"convertedMean":cp*numerator/denominator});
         value["gekiso"] = json!({"just":detail["just"],"luckSamples":detail["luckSamples"],"sampled":detail["sampled"],"rank":1});
     } else if !detail["bonus"].is_null() {
         let cp = master::number(&detail["challengePoints"], 0.0);
@@ -204,7 +204,7 @@ fn hit_json(state: &State, hit: &Hit) -> Value {
             .map(|v| master::number(v, 0.0))
             .reduce(f64::max)
             .unwrap_or(mean);
-        value["event"] = json!({"mean":if plan{master::number(&detail["directMean"],mean)}else{mean},"bonusPercent":master::number(&detail["bonus"],0.0)/100.0,"challengePoints":cp,"perPlayMin":master::number(&detail["directMin"],low),"perPlayMax":master::number(&detail["directMax"],high),"directMean":detail["directMean"],"otherMean":detail["otherMean"]});
+        value["event"] = json!({"mean":if plan{master::number(&detail["directMean"],mean)}else{mean},"bonusPercent":master::number(&detail["bonus"],0.0)/100.0,"challengePoints":cp,"perPlayMin":master::number(&detail["directMin"],low),"perPlayMax":master::number(&detail["directMax"],high),"directMean":detail["directMean"],"otherMean":detail["otherMean"],"rankPayouts":detail["rankPayouts"]});
         if state.goal["ranking"] == "pt-only" {
             value["event"]["rewardSum"] = detail["rewardSum"].clone();
             value["event"]["comparisonSum"] = detail["comparisonSum"].clone();
