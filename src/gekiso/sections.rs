@@ -259,7 +259,7 @@ pub(crate) fn replay(
 ) -> Result<Vec<Observation>, String> {
     replay_until(master, chart, deck, seeds, ReplayOptions {
         power, opponents, window, deadline: f64::INFINITY,
-    }).map(|value| value.expect("unlimited section replay"))
+    }, &mut Vec::new()).and_then(|value| value.ok_or_else(|| "cancelled".into()))
 }
 
 pub(crate) struct ReplayOptions<'a> {
@@ -275,6 +275,7 @@ pub(crate) fn replay_until(
     deck: &[Performer],
     seeds: &[i32],
     options: ReplayOptions<'_>,
+    completed: &mut Vec<Observation>,
 ) -> Result<Option<Vec<Observation>>, String> {
     let ReplayOptions { power, opponents, window, deadline } = options;
     let random = crate::gekiso::replay_random(master, chart, deck);
@@ -289,47 +290,36 @@ pub(crate) fn replay_until(
     if crate::clock::deadline_expired(deadline) {
         return Ok(None);
     }
-    let events: Vec<Vec<_>> = live::orders()
-        .iter()
-        .map(|order| {
-            chart
-                .full
-                .events
-                .iter()
-                .map(|&(event, time)| (order[event], time))
-                .collect()
-        })
-        .collect();
-    let mut chronological: Vec<_> = (0..chart.full.events.len()).collect();
-    chronological.sort_by_key(|&event| (chart.full.events[event].1, event));
-    let mut capacity = [0; 5];
-    for row in &events {
-        let mut counts = [0; 5];
-        for &(member, _) in row {
-            counts[member] += 1;
-        }
-        for (maximum, count) in capacity.iter_mut().zip(counts) {
-            *maximum = (*maximum).max(count);
-        }
+    let original_orders: Vec<_> = (0..live::orders().len()).collect();
+    if chart.replay_layout.get().is_none() {
+        let _ = chart.replay_layout.set(super::replay_layout(chart, &original_orders)?);
     }
-    let orders: Vec<_> = (0..120).collect();
+    let shared = chart.replay_layout.get().unwrap();
+    let local;
+    let layout = if shared.events == chart.full.events { shared } else {
+        local = super::replay_layout(chart, &original_orders)?;
+        &local
+    };
+    let events = &layout.event_orders;
+    let orders: Vec<_> = (0..events.len()).collect();
     let make_model = |seed| {
         let mut params = chart.params();
         params.power = power;
         params.music_type = chart.music_type;
-        let mut model = Model::with_live_capacity(
+        let mut model = Model::with_prepared_notes(
             master,
             deck,
-            &chart.full.notes,
+            chart.prepared_notes(),
             &events[0],
             params,
             Some(&chart.setup),
-            (seed, false, Some(&capacity)),
+            (seed, false, Some(&layout.live_capacity)),
         )?;
         chart.fixed_life(&mut model);
         model.just_window = window.cloned();
         Ok::<_, String>(model)
     };
+    let remap = |rows: &[Observation]| layout.indices.iter().map(|&index| rows[index]).collect::<Vec<_>>();
     if let Some(opponents) = opponents.filter(|_| !random && runs.len() > 1) {
         let mut replay = ScenarioReplay {
             opponents: runs.iter().map(|&seed| opponents[seed as usize % opponents.len()].as_slice()).collect(),
@@ -338,8 +328,8 @@ pub(crate) fn replay_until(
         let samples: Vec<_> = (0..runs.len()).collect();
         let tree = ReplayTree::<true> {
             chart,
-            events: &events,
-            chronological,
+            events,
+            chronological: layout.chronological.clone(),
             generation: crate::cancellation_generation(),
             deadline,
             observe: None,
@@ -348,47 +338,105 @@ pub(crate) fn replay_until(
             stopped: AtomicBool::new(false),
             detail: None,
         };
-        return Ok(tree.visit_scenarios(make_model(runs[0])?, &orders, 0, 0, &samples, &mut replay)?
-            .then_some(replay.observations));
+        return match tree.visit_scenarios(make_model(runs[0])?, &orders, 0, 0, &samples, &mut replay) {
+            Ok(complete) => Ok(complete.then(|| replay.observations.chunks_exact(120).flat_map(remap).collect())),
+            Err(error) if error == "cancelled" => Ok(None),
+            Err(error) => Err(error),
+        };
     }
     let generation = crate::cancellation_generation();
-    let batches = crate::parallel::map(&runs, |&seed| -> Result<_, String> {
-        if generation != crate::cancellation_generation() {
-            return Err("cancelled".into());
+    let layout_tree = ReplayTree::<true> {
+        chart,
+        events,
+        chronological: layout.chronological.clone(),
+        generation,
+        deadline,
+        observe: None,
+        upper: &[],
+        multiplicities: &[],
+        stopped: AtomicBool::new(false),
+        detail: None,
+    };
+    let plan = {
+        let mut branches = layout.branches.lock().unwrap();
+        Arc::clone(branches.entry(orders.clone()).or_insert_with(|| {
+            Arc::new(layout_tree.prepare_branch(orders.clone(), 0, 0, false))
+        }))
+    };
+    let remaining = &runs[completed.len() / original_orders.len()..];
+    if remaining.is_empty() {
+        return Ok(Some(std::mem::take(completed)));
+    }
+    let workers = crate::parallel::workers(remaining.len()).max(1);
+    let prefix = if opponents.is_none() && runs.len() >= 8 {
+        chart.lottery_prefix_frame().map(|frame| frame.min(plan.until)).filter(|&frame| frame >= 120)
+    } else { None };
+    let jobs: Vec<_> = remaining.chunks(remaining.len().div_ceil(workers)).collect();
+    let batches = crate::parallel::map(&jobs, |batch| {
+        let mut template = make_model(batch[0])?;
+        let mut memo = None;
+        template.score.score.calculator.share_note_memo(&mut memo, chart.full.notes.len());
+        let mut results = Vec::with_capacity(batch.len());
+        let mut from = 0;
+        if let Some(frame) = prefix {
+            let mut initial = template.clone();
+            match layout_tree.advance(&mut initial, 0, frame) {
+                Ok(true) if initial.random.draws == 0 => {
+                    template = initial;
+                    from = frame;
+                }
+                Ok(true) => {}
+                Ok(false) => return Ok((batch.len(), results)),
+                Err(error) if error == "cancelled" => return Ok((batch.len(), results)),
+                Err(error) => return Err(error),
+            }
         }
-        if crate::clock::deadline_expired(deadline) {
+        for &seed in *batch {
+            if crate::clock::milliseconds() >= deadline || generation != crate::cancellation_generation() {
+                break;
+            }
+            let observations = Mutex::new(vec![Observation::default(); orders.len()]);
+            let record = |model: &Model<'_>, orders: &[usize]| {
+                let observation = Observation::from_model(model);
+                let mut values = observations.lock().unwrap();
+                for &order in orders {
+                    values[order] = observation;
+                }
+            };
+            let tree = ReplayTree::<true> {
+                chart,
+                events,
+                chronological: layout.chronological.clone(),
+                generation,
+                deadline,
+                observe: None,
+                upper: &[],
+                multiplicities: &[],
+                stopped: AtomicBool::new(false),
+                detail: Some(&record),
+            };
+            let mut model = template.clone();
+            model.random = crate::full::core::Random::new(seed);
+            if let Some(samples) = opponents {
+                model.gk.as_mut().unwrap().section_opponents =
+                    Some(Arc::new(samples[seed as usize % samples.len()].clone()));
+            }
+            let mut unused = vec![(0.0, [0.0; 3]); orders.len()];
+            match tree.visit_prepared_from(model, &plan, from, &mut unused) {
+                Ok(true) => results.push(remap(&observations.into_inner().unwrap())),
+                Ok(false) => break,
+                Err(error) if error == "cancelled" => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok::<_, String>((batch.len(), results))
+    })?;
+    for (count, batch) in batches {
+        let complete = batch.len() == count;
+        completed.extend(batch.into_iter().flatten());
+        if !complete {
             return Ok(None);
         }
-        let observations = Mutex::new(vec![Observation::default(); 120]);
-        let record = |model: &Model<'_>, orders: &[usize]| {
-            let observation = Observation::from_model(model);
-            let mut values = observations.lock().unwrap();
-            for &order in orders {
-                values[order] = observation;
-            }
-        };
-        let tree = ReplayTree::<true> {
-            chart,
-            events: &events,
-            chronological: chronological.clone(),
-            generation,
-            deadline,
-            observe: None,
-            upper: &[],
-            multiplicities: &[],
-            stopped: AtomicBool::new(false),
-            detail: Some(&record),
-        };
-        let mut model = make_model(seed)?;
-        if let Some(samples) = opponents {
-            model.gk.as_mut().unwrap().section_opponents =
-                Some(Arc::new(samples[seed as usize % samples.len()].clone()));
-        }
-        let mut unused = vec![(0.0, [0.0; 3]); 120];
-        Ok(tree.visit(model, &orders, 0, 0, &mut unused)?.then(|| observations.into_inner().unwrap()))
-    })?;
-    if batches.iter().any(Option::is_none) {
-        return Ok(None);
     }
-    Ok(Some(batches.into_iter().flatten().flatten().collect()))
+    Ok(Some(std::mem::take(completed)))
 }

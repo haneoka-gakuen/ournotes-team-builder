@@ -1439,6 +1439,31 @@ impl EventObjective {
         })
     }
 
+    pub(crate) fn rank_bound_misses(&self, totals: Totals, minimum: i32) -> bool {
+        self.core.as_ref().is_some_and(|core| {
+            !core.uses_reachable_timing()
+                && self.score_upper(totals) < self.minimum_rank_score(minimum)
+        })
+    }
+
+    pub(crate) fn assignment_misses_rank(
+        &mut self,
+        members: &[usize],
+        assigned: &[i32],
+        from: usize,
+        power: f64,
+        minimum: i32,
+    ) -> bool {
+        if !(0.0..=i32::MAX as f64).contains(&power)
+            || self.core.as_ref().is_none_or(|core| core.uses_reachable_timing())
+        {
+            return false;
+        }
+        let required = self.minimum_rank_score(minimum);
+        self.score_upper_orders(members, assigned, from, power)
+            .is_some_and(|orders| orders[0].next_up() < required)
+    }
+
     pub(crate) fn meets_minimum_rank(
         &mut self,
         team: &Team,

@@ -20,6 +20,30 @@ pub(crate) struct SharedInput<'a> {
     pub floor: f64,
     pub on_candidate: Option<CandidateListener<'a>>,
     pub sections: Option<&'a sections::Plan>,
+    pub proof: Option<&'a mut SharedProof>,
+}
+
+#[derive(Default)]
+pub(crate) struct SharedProof {
+    started: bool,
+    completed_levels: HashSet<i32>,
+    level: Option<i32>,
+    traversal: search::Proof,
+    hits: Vec<Hit>,
+    replay: std::cell::RefCell<ReplayProgress>,
+    bounds: Vec<ChartBounds>,
+}
+
+#[derive(Clone, Default)]
+struct ChartBounds {
+    preparation: Option<Arc<crate::rewards::BoundPreparation>>,
+    luck: Option<Option<Arc<crate::rewards::LuckEnvelope>>>,
+}
+
+#[derive(Default)]
+struct ReplayProgress {
+    team: Option<Team>,
+    scores: Vec<Option<Exact>>,
 }
 
 struct SongObjective<'k, 'a> {
@@ -332,6 +356,7 @@ struct Combined<'k, 'a> {
     joint_seed_pending: bool,
     cooperative_floor: bool,
     completed: Vec<Team>,
+    replay: Option<&'k std::cell::RefCell<ReplayProgress>>,
     floor: f64,
     k: usize,
     last_bounds: Vec<f64>,
@@ -666,6 +691,7 @@ impl<'k, 'a> Combined<'k, 'a> {
             last_totals: Vec::new(),
             last_prefix: None,
             prefix_ceilings: std::array::from_fn(|_| PrefixCeilings::default()),
+            replay: None,
             formation_bounds: None,
             settlement_gaps,
             refinement_order,
@@ -822,13 +848,22 @@ impl<'k, 'a> Combined<'k, 'a> {
         let mut details = vec![Value::Null; self.songs.len()];
         let mut scores = vec![0.0; self.songs.len()];
         let mut pending = Vec::new();
+        let mut replay = self.replay.map(|replay| replay.borrow_mut());
+        if let Some(replay) = &mut replay {
+            if replay.team.as_ref().is_none_or(|old| old.members != team.members || old.snaps != team.snaps) {
+                replay.team = Some(team.clone());
+                replay.scores.clear();
+                replay.scores.resize(self.songs.len(), None);
+            }
+        }
+        let restored = replay.as_ref().map(|replay| replay.scores.clone());
         let exact_song = |song: &mut SongObjective<'_, '_>, power: i64| -> Result<Exact, String> {
             let mut score = song.adapter.kernel.exact(team, power as i32, true)?;
             song.adapter.kernel.decorate_window(team, power as i32, &mut score.detail)?;
             Ok(score)
         };
         let score_song = |song: &mut SongObjective<'_, '_>, power: i64, ceiling: Option<f64>| -> Result<ChartSettlement, String> {
-            if interruptible && crate::clock::preparation_expired() {
+            if interruptible && crate::clock::preparation_expired_at(crate::clock::milliseconds()) {
                 return Err(SETTLEMENT_DEADLINE.into());
             }
             if ceiling.is_none() && cutoff.is_some() {
@@ -841,7 +876,10 @@ impl<'k, 'a> Combined<'k, 'a> {
                     return Ok(ChartSettlement::Upper(upper));
                 }
             }
-            let exact = exact_song(song, power)?;
+            let exact = match exact_song(song, power) {
+                Err(error) if interruptible && error == "cancelled" => return Err(SETTLEMENT_DEADLINE.into()),
+                result => result?,
+            };
             debug_assert!(ceiling.is_none_or(|upper| exact.key <= upper), "nominal average exceeds its unrounded upper bound");
             Ok(ChartSettlement::Exact(exact))
         };
@@ -855,6 +893,9 @@ impl<'k, 'a> Combined<'k, 'a> {
                 }
                 ChartSettlement::Exact(score) => {
                     debug_assert!(score.key <= bounds[index], "shared song {} score {} exceeds {}", index, score.key, bounds[index]);
+                    if let Some(replay) = &mut replay {
+                        replay.scores[index] = Some(score.clone());
+                    }
                     scores[index] = score.key;
                     details[index] = score.detail;
                     score.key
@@ -884,6 +925,12 @@ impl<'k, 'a> Combined<'k, 'a> {
         };
         let mut first_pass = Vec::with_capacity(order.len());
         for index in order {
+            if let Some(score) = restored.as_ref().and_then(|scores| scores[index].clone()) {
+                if let Some(upper) = accept(index, ChartSettlement::Exact(score), &mut pending) {
+                    return Ok(search::Evaluation::Pruned(upper));
+                }
+                continue;
+            }
             let cached = cutoff.and_then(|_| {
                 let power = powers[if same_power { 0 } else { index }].total;
                 self.songs[index].adapter.kernel.cached_formation_mean(&team.members, &team.snaps, power)
@@ -2335,13 +2382,18 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
         floor,
         mut on_candidate,
         sections,
+        mut proof,
     } = input;
     let started = (env.now)();
+    let resumed = proof.as_ref().is_some_and(|proof| proof.started);
+    if let Some(proof) = &mut proof {
+        proof.started = true;
+    }
     let weighted_scout = charts.len() >= 48 && k == 1 && initial.is_empty() && env.window_policy.is_none()
         && env.constraints.leader.is_none() && env.constraints.bindings.is_empty()
         && env.constraints.required_members.is_empty();
     let mut early = None;
-    if !seeded && !defer_warm_start && !weighted_scout && sections.is_none() {
+    if !resumed && !seeded && !defer_warm_start && !weighted_scout && sections.is_none() {
         let constraints = &env.constraints;
         let locked = constraints.leader.filter(|&leader| leader >= 0).is_some_and(|leader| {
             let members: BTreeSet<_> = constraints.required_members.iter().copied()
@@ -2384,7 +2436,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                 initial.push(hit.team.clone());
             }
         }
-        if let Some(team) = initial.first() {
+        if let Some(team) = initial.first().filter(|_| proof.is_none() || seeds.is_empty()) {
             early = initial_hit(&env, charts, music, &seeds, team, min_combo_bonus, deadline)?;
             if let (Some(hit), Some(callback)) = (&early, on_candidate.as_deref_mut()) { callback(std::slice::from_ref(hit)); }
             if sole_formation && early.is_some() && (env.now)() < deadline && env.generation == crate::cancellation_generation() {
@@ -2393,7 +2445,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             }
         }
     }
-    let mut hits = Vec::new();
+    let mut hits = proof.as_ref().map_or_else(Vec::new, |proof| proof.hits.clone());
     if let Some(hit) = early { offer(&mut hits, env.members, hit); }
     if let Some(plan) = sections {
         for hit in plan.incumbents.borrow().iter().chain(plan.reference_hit.iter()) {
@@ -2401,6 +2453,9 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
         }
     }
     if (env.now)() >= deadline {
+        if let Some(proof) = proof {
+            proof.hits = ranked(&hits, k);
+        }
         return Ok(search::Output { hits: ranked(&hits, k), proven: false, bound: None, stats: search::Stats { elapsed_ms: (env.now)()-started, ..Default::default() } });
     }
     let section_charts = sections.map(|_| charts.iter().map(|chart| chart.converted_judgements(&chart.judgements).unwrap()).collect::<Vec<_>>());
@@ -2430,6 +2485,13 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             kernel
         })
         .collect();
+    if let Some(proof) = &mut proof {
+        proof.bounds.resize(kernels.len(), ChartBounds::default());
+        for (kernel, bounds) in kernels.iter_mut().zip(&proof.bounds) {
+            kernel.bound_preparation = bounds.preparation.clone();
+            kernel.global_fixed_luck = bounds.luck.clone();
+        }
+    }
     let same_levels = kernels
         .iter()
         .all(|kernel| kernel.bonuses == kernels[0].bonuses);
@@ -2488,7 +2550,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
     }
     if let Some(callback)=on_candidate.as_deref_mut().filter(|_|!hits.is_empty()) {callback(&ranked(&hits,k));}
     let mut stats = search::Stats::default();
-    if !seeded && !defer_warm_start && !weighted_scout
+    if !resumed && !seeded && !defer_warm_start && !weighted_scout
         && (initial.is_empty() || levels.len() > 1 && kernels.iter().any(|kernel| kernel.chart.luck))
     {
         let mut objective = PowerSeed::new(kernels[0].bonuses.clone());
@@ -2520,6 +2582,10 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
     if let Some(owned) = owned_levels {
         levels.retain(|level| owned.contains(level));
     }
+    if let Some(proof) = &mut proof {
+        levels.retain(|level| !proof.completed_levels.contains(level));
+        levels.sort_by_key(|level| Some(*level) != proof.level);
+    }
     let mut proven = true;
     let mut bound: Option<f64> = None;
     for level in levels {
@@ -2534,7 +2600,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
         let parallel = kernels.len() >= 16 && crate::parallel::workers(kernels.len()) > 1;
         #[cfg(target_arch = "wasm32")]
         let parallel = false;
-        let adapters: Option<Vec<_>> = if parallel {
+        let adapters: Vec<_> = if parallel {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let started = (env.now)();
@@ -2544,14 +2610,22 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                 crate::parallel::map(&tasks, |task| {
                     let kernel = task.lock().unwrap().take().unwrap();
                     Ok::<_, String>(crate::parallel::serial(|| prepare(kernel, &now)))
-                })?.into_iter().collect::<Option<Vec<_>>>()
+                })?
             }
             #[cfg(target_arch = "wasm32")]
             unreachable!()
         } else {
             kernels.iter_mut().map(|kernel| prepare(kernel, env.now)).collect()
         };
-        let Some(adapters) = adapters.filter(|_| (env.now)() < deadline) else {
+        if let Some(proof) = &mut proof {
+            for (cached, adapter) in proof.bounds.iter_mut().zip(&adapters) {
+                if let Some(adapter) = adapter {
+                    cached.preparation = adapter.kernel.bound_preparation.clone();
+                    cached.luck = adapter.kernel.global_fixed_luck.clone();
+                }
+            }
+        }
+        let Some(adapters) = adapters.into_iter().collect::<Option<Vec<_>>>().filter(|_| (env.now)() < deadline) else {
             proven=false;
             break;
         };
@@ -2562,7 +2636,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             music,
             same_levels,
             min_combo_bonus.max(1),
-            !seeded && !defer_warm_start && current.len() < k,
+            !resumed && !seeded && !defer_warm_start && current.len() < k,
             weighted_scout && deadline == f64::INFINITY && !env.constraints.no_snaps && env.snaps.len() >= 10,
             cooperative_floor,
         );
@@ -2604,11 +2678,22 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                     floor
                 },
             };
+        let traversal = proof.as_deref_mut().map(|proof| {
+            if proof.level != Some(level) {
+                proof.level = Some(level);
+                proof.traversal = search::Proof::default();
+            }
+            if sections.is_none() {
+                objective.replay = Some(&proof.replay);
+            }
+            &mut proof.traversal
+        });
         let out = if let Some(plan) = sections {
             let floor_rank=current.get(k-1).map(|hit|[hit.key,hit.detail["sectionTie"][0].as_f64().unwrap_or(0.0),hit.detail["sectionTie"][1].as_f64().unwrap_or(0.0)]);
             let mut target = sections::Wrapper::new(&mut objective, &env, section_charts.as_ref().unwrap(), music, plan, floor_rank);
-            env.run(&mut target, run, None, Some(&mut accept))?
-        } else { env.run(&mut objective, run, None, Some(&mut accept))? };
+            env.run_proof(&mut target, run, None, Some(&mut accept), traversal)?
+        } else { env.run_proof(&mut objective, run, None, Some(&mut accept), traversal)? };
+        drop(objective);
         stats.add(&out.stats);
         if !out.proven {
             proven = false;
@@ -2621,6 +2706,16 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
         for hit in out.hits.into_iter().filter(|hit| hit.key.is_finite()) {
             offer(&mut hits, env.members, hit);
         }
+        if let Some(proof) = &mut proof {
+            if out.proven {
+                proof.completed_levels.insert(level);
+                proof.level = None;
+                proof.traversal = search::Proof::default();
+            } else {
+                // Only one level is in flight. Resume its unfinished traversal first.
+                break;
+            }
+        }
         if let Some(callback) = on_candidate.as_deref_mut() {
             callback(&ranked(&hits, k));
         }
@@ -2628,6 +2723,9 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
     stats.elapsed_ms = (env.now)() - started;
     if !proven {
         bound = Some(f64::INFINITY);
+    }
+    if let Some(proof) = proof {
+        proof.hits = ranked(&hits, k);
     }
     Ok(search::Output {
         hits: ranked(&hits, k),

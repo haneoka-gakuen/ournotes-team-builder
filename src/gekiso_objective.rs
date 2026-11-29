@@ -14,7 +14,7 @@ use crate::{
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde_json::{json, Value};
-pub(crate) use shared::{search_shared, SharedInput};
+pub(crate) use shared::{search_shared, SharedInput, SharedProof};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
@@ -10628,8 +10628,20 @@ impl<'a> Environment<'a> {
     where
         'a: 'b,
     {
-        search::search_at(
-            search::Input {
+        self.run_proof(objective, run, owns, callback, None)
+    }
+    fn run_proof<'b, O: Objective>(
+        &'b self,
+        objective: &'b mut O,
+        run: Run,
+        owns: Option<Ownership<'b>>,
+        callback: Option<CandidateListener<'b>>,
+        proof: Option<&mut search::Proof>,
+    ) -> Result<search::Output, String>
+    where
+        'a: 'b,
+    {
+        let input = search::Input {
                 master: self.master,
                 player: self.player,
                 members: self.members,
@@ -10652,9 +10664,12 @@ impl<'a> Environment<'a> {
                 snap_power_percent: None,
                 on_candidate: callback,
                 progress: None,
-            },
-            self.generation,
-        )
+        };
+        if let Some(proof) = proof {
+            search::resume_at(input, self.generation, proof)
+        } else {
+            search::search_at(input, self.generation)
+        }
     }
     fn power(&self, team: &Team) -> Result<power::TeamPower, String> {
         let members: Vec<_> = team

@@ -559,6 +559,7 @@ struct Assignment {
     set_low: f64,
     exact_low: f64,
     programs: Option<ProgramAssignments>,
+    proof_domain: Option<usize>,
 }
 struct ProgramAssignments {
     base: Totals,
@@ -650,7 +651,46 @@ impl Members {
     }
 }
 const NONE: f64 = -1e15;
+/// Owned work for one immutable search domain. Only completed branches and
+/// settled formations enter the checkpoint. Retained hits justify its cuts.
+#[derive(Default)]
+pub(crate) struct Proof {
+    started: bool,
+    leaders: HashSet<usize>,
+    rosters: HashSet<[usize; 5]>,
+    settled: HashMap<[usize; 5], HashSet<[i32; 5]>>,
+    domains: HashMap<[usize; 5], Vec<AssignmentProof>>,
+    hits: Vec<Hit>,
+}
+
+struct AssignmentProof {
+    options: Vec<Vec<i32>>,
+    progress: SnapProof,
+}
+
+#[derive(Default)]
+struct SnapProof {
+    complete: bool,
+    children: HashMap<i32, SnapProof>,
+}
+impl SnapProof {
+    fn covers(&self, prefix: &[i32]) -> bool {
+        self.complete || prefix.split_first().is_some_and(|(snap, rest)| {
+            self.children.get(snap).is_some_and(|child| child.covers(rest))
+        })
+    }
+    fn finish(&mut self, prefix: &[i32]) {
+        if let Some((snap, rest)) = prefix.split_first() {
+            self.children.entry(*snap).or_default().finish(rest);
+        } else {
+            self.complete = true;
+            self.children.clear();
+        }
+    }
+}
+
 struct Runner<'a, O: Objective + ?Sized> {
+    proof: Option<Proof>,
     input: Input<'a, O>,
     started: f64,
     last_notify: f64,
@@ -1062,6 +1102,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             option_scratch: std::array::from_fn(|_| Vec::new()),
             retained: HashMap::default(),
             compact_at: 4096,
+            proof: None,
             timed_out: false,
             unexplored: f64::NEG_INFINITY,
             stats: Stats::default(),
@@ -1133,7 +1174,8 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         }
     }
     fn cannot_improve(&self, upper: f64) -> bool {
-        (self.input.objective.live_floor()
+        (self.team_filter && upper == f64::NEG_INFINITY)
+            || (self.input.objective.live_floor()
             && self.input.objective.live_floor_exclusive()
             && upper <= crate::search_floor())
             || (self.input.floor_exclusive && upper <= self.input.floor)
@@ -1237,6 +1279,15 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 && local.is_finite(),
         };
         let was_evaluated = evaluated.is_some();
+        let formation = (!was_evaluated && self.proof.is_some()).then(|| {
+            (<[usize; 5]>::try_from(candidate.team.members.as_slice()).unwrap(),
+             <[i32; 5]>::try_from(candidate.team.snaps.as_slice()).unwrap())
+        });
+        if let Some((members, snaps)) = formation {
+            if self.proof.as_ref().unwrap().settled.get(&members).is_some_and(|rows| rows.contains(&snaps)) {
+                return Ok(());
+            }
+        }
         let exact = if let Some(exact) = evaluated {
             Evaluation::Exact(exact)
         } else {
@@ -1251,6 +1302,9 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             };
             exact
         };
+        if let Some((members, snaps)) = formation {
+            self.proof.as_mut().unwrap().settled.entry(members).or_default().insert(snaps);
+        }
         let exact = match exact {
             Evaluation::Exact(exact) => exact,
             Evaluation::Pruned(bound) => {
@@ -2209,6 +2263,9 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         bonus: f64,
         member_part: f64,
     ) -> Result<(), String> {
+        if self.timed_out && self.proof.is_some() {
+            return Ok(());
+        }
         let left = 4 - m.chosen.len();
         let mut selected = [0; 5];
         selected[0] = m.leader;
@@ -2663,6 +2720,13 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         picks: Vec<i32>,
         totals: Totals,
     ) -> Result<(), String> {
+        if let Some(proof) = &self.proof {
+            if self.timed_out || proof.settled.get(a.team.as_slice())
+                .is_some_and(|rows| rows.contains(picks.as_slice()))
+            {
+                return Ok(());
+            }
+        }
         let team = Team {
             members: a.team.clone(),
             snaps: picks,
@@ -2730,6 +2794,22 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         Ok(())
     }
     fn assign(&mut self, team: Vec<usize>) -> Result<(), String> {
+        let Some(proof) = &self.proof else { return self.assign_roster(team); };
+        let roster = <[usize; 5]>::try_from(team.as_slice()).unwrap();
+        if proof.rosters.contains(&roster) {
+            return Ok(());
+        }
+        self.assign_roster(team)?;
+        if !self.timed_out {
+            let proof = self.proof.as_mut().unwrap();
+            proof.rosters.insert(roster);
+            proof.settled.remove(&roster);
+            proof.domains.remove(&roster);
+        }
+        Ok(())
+    }
+
+    fn assign_roster(&mut self, team: Vec<usize>) -> Result<(), String> {
         if let Some(floor)=self.input.objective.ranked_bounds().then(||self.rank_limit()).flatten() {
             if let Some(upper)=self.input.objective.roster_rank_upper(&team) {
                 if self.rank_pruned(upper,floor) {return Ok(());}
@@ -2956,6 +3036,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             set_low: f64::NEG_INFINITY,
             exact_low,
             programs: None,
+            proof_domain: None,
         };
         let base_total = a.base_power.iter().fold(0.0, |sum, v| sum + v);
         self.input.objective.prepare_assignment_power(base_total);
@@ -3273,6 +3354,20 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         Ok(false)
     }
     fn walk_domain(&mut self, a: &mut Assignment, totals: Totals) -> Result<(), String> {
+        if let Some(proof) = &mut self.proof {
+            let roster = <[usize; 5]>::try_from(a.team.as_slice()).unwrap();
+            let domains = proof.domains.entry(roster).or_default();
+            let index = domains.iter().position(|domain| domain.options == a.options)
+                .unwrap_or_else(|| {
+                    let index = domains.len();
+                    domains.push(AssignmentProof { options: a.options.clone(), progress: SnapProof::default() });
+                    index
+                });
+            a.proof_domain = Some(index);
+            if domains[index].progress.complete {
+                return Ok(());
+            }
+        }
         self.try_assignment_proposal(a, totals)?;
         if self.timed_out {
             return Ok(());
@@ -3432,6 +3527,25 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         }
     }
     fn snap_walk(&mut self, a: &mut Assignment, slot: usize, totals: Totals) -> Result<(), String> {
+        let Some(domain) = a.proof_domain else { return self.snap_branch(a, slot, totals); };
+        if self.timed_out {
+            return Ok(());
+        }
+        let roster = <[usize; 5]>::try_from(a.team.as_slice()).unwrap();
+        let mut prefix = [0; 5];
+        prefix[..slot].copy_from_slice(&a.assigned[..slot]);
+        let prefix = &prefix[..slot];
+        if self.proof.as_ref().unwrap().domains[&roster][domain].progress.covers(prefix) {
+            return Ok(());
+        }
+        self.snap_branch(a, slot, totals)?;
+        if !self.timed_out {
+            self.proof.as_mut().unwrap().domains.get_mut(&roster).unwrap()[domain].progress.finish(prefix);
+        }
+        Ok(())
+    }
+
+    fn snap_branch(&mut self, a: &mut Assignment, slot: usize, totals: Totals) -> Result<(), String> {
         if !self.timed_out {
             self.stats.snap_nodes += 1;
             if self.stats.snap_nodes & 1023 == 0 {
@@ -3862,7 +3976,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             .map(|&j| self.snap_bonus[j])
             .sum();
     }
-    fn run(mut self) -> Result<Output, String> {
+    fn run(&mut self) -> Result<Output, String> {
         let n = self.input.members.len();
         let mut leaders: Vec<_> = (0..n)
             .filter(|i| {
@@ -3911,37 +4025,65 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 hits: Vec::new(),
                 proven: true,
                 bound: None,
-                stats: self.stats,
+                stats: std::mem::take(&mut self.stats),
             });
         }
-        let mut seen = HashSet::default();
-        for seed in self.input.seeds.clone() {
-            if self.timed_out || self.expired() {
-                break;
+        let resumed = self.proof.as_ref().is_some_and(|proof| proof.started);
+        if resumed {
+            self.hits = std::mem::take(&mut self.proof.as_mut().unwrap().hits);
+            for hit in &self.hits {
+                let key = self.set_key(&hit.team.members);
+                self.frontier.offer(&key, hit.key);
+                self.retained.insert(key.clone(), hit.key);
+                self.hit_keys.push(key);
             }
-            if self.seed_valid(&seed) {
-                let key = format!("{:?}|{:?}", seed.members, seed.snaps);
-                if seen.insert(key) {
-                    self.evaluate_seed(seed)?;
+            self.input.objective.observe_hits(&self.hits);
+        } else {
+            let mut seen = HashSet::default();
+            for seed in self.input.seeds.clone() {
+                if self.timed_out || self.expired() {
+                    break;
+                }
+                if self.seed_valid(&seed) {
+                    let key = format!("{:?}|{:?}", seed.members, seed.snaps);
+                    if seen.insert(key) {
+                        self.evaluate_seed(seed)?;
+                    }
                 }
             }
+            let owned_leaders = self
+                .input
+                .shard
+                .filter(|(_, count)| *count > 1)
+                .map(|_| leaders.as_slice());
+            if !self.timed_out {
+                self.warm_seed(owned_leaders)?;
+            }
+            if let Some(proof) = &mut self.proof {
+                proof.started = true;
+            }
         }
-        let owned_leaders = self
-            .input
-            .shard
-            .filter(|(_, count)| *count > 1)
-            .map(|_| leaders.as_slice());
-        if !self.timed_out {
-            self.warm_seed(owned_leaders)?;
-        }
+        let mut previous_leader = None;
         for (position, &leader) in leaders.iter().enumerate() {
+            if let Some(proof) = &mut self.proof {
+                if let Some(previous) = previous_leader.take().filter(|_| !self.timed_out) {
+                    proof.leaders.insert(previous);
+                    proof.rosters.retain(|team| team[0] != previous);
+                    proof.settled.retain(|team, _| team[0] != previous);
+                    proof.domains.retain(|team, _| team[0] != previous);
+                }
+                if proof.leaders.contains(&leader) {
+                    continue;
+                }
+                previous_leader = Some(leader);
+            }
             if let Some(callback) = self.input.progress.as_deref_mut() {
                 callback(position, leaders.len());
             }
             if self.expired() {
                 self.timed_out = true;
             }
-            if self.timed_out && (self.unexplored == f64::INFINITY || !self.input.objective.retain_budget_bound()) {
+            if self.timed_out && (self.proof.is_some() || self.unexplored == f64::INFINITY || !self.input.objective.retain_budget_bound()) {
                 self.unexplored = f64::INFINITY;
                 break;
             }
@@ -4308,15 +4450,18 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             self.hit_keys.truncate(self.input.k);
         }
         self.stats.elapsed_ms = (self.input.now)() - self.started;
+        if let Some(proof) = &mut self.proof {
+            proof.hits.clone_from(&self.hits);
+        }
         Ok(Output {
-            hits: self.hits,
+            hits: std::mem::take(&mut self.hits),
             proven: !self.timed_out,
             bound: if self.timed_out {
                 Some(self.unexplored)
             } else {
                 None
             },
-            stats: self.stats,
+            stats: std::mem::take(&mut self.stats),
         })
     }
 }
@@ -4391,9 +4536,28 @@ pub(crate) fn search_at<O: Objective>(
     run_search_at(input, generation)
 }
 
+pub(crate) fn resume_at<O: Objective>(
+    input: Input<'_, O>,
+    generation: u64,
+    proof: &mut Proof,
+) -> Result<Output, String> {
+    debug_assert!(input.streaming && !input.objective.live_floor());
+    #[cfg(target_arch = "wasm32")]
+    let input = input.erase();
+    run_proof_at(input, generation, Some(proof))
+}
+
 fn run_search_at<O: Objective + ?Sized>(
     input: Input<'_, O>,
     generation: u64,
+) -> Result<Output, String> {
+    run_proof_at(input, generation, None)
+}
+
+fn run_proof_at<O: Objective + ?Sized>(
+    input: Input<'_, O>,
+    generation: u64,
+    proof: Option<&mut Proof>,
 ) -> Result<Output, String> {
     if generation != crate::cancellation_generation() || (input.now)() >= input.deadline {
         return Ok(Output {
@@ -4413,5 +4577,12 @@ fn run_search_at<O: Objective + ?Sized>(
     }
     let mut runner = Runner::new(input);
     runner.generation = generation;
-    runner.run()
+    if let Some(proof) = proof {
+        runner.proof = Some(std::mem::take(proof));
+        let result = runner.run();
+        *proof = runner.proof.take().unwrap();
+        result
+    } else {
+        runner.run()
+    }
 }

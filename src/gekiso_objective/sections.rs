@@ -11,6 +11,14 @@ pub(crate) struct Reuse {
     metrics: Vec<HashMap<[u32; 5], [f64; 3]>>,
     ceilings: HashMap<Vec<usize>, [f64; 2]>,
     scores: HashMap<(Vec<usize>, Vec<i32>), Exact>,
+    replay: Option<SectionReplay>,
+}
+
+struct SectionReplay {
+    team: (Vec<usize>, Vec<i32>),
+    details: Vec<Value>,
+    summaries: Vec<Summary>,
+    samples: Vec<crate::gekiso::sections::Observation>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -177,6 +185,7 @@ pub(super) struct Wrapper<'a, 'b> {
     metrics: Vec<HashMap<[u32; 5], [f64; 3]>>,
     actor_ids: HashMap<Performer, u32>,
     scores: HashMap<(Vec<usize>, Vec<i32>), Exact>,
+    replay: Option<SectionReplay>,
     metric_master: Master,
     floor_rank: Option<[f64; 3]>,
     inert_snapshots: bool,
@@ -343,6 +352,7 @@ impl<'a, 'b> Wrapper<'a, 'b> {
             metrics: reused.metrics,
             actor_ids: reused.actor_ids,
             scores: reused.scores,
+            replay: reused.replay,
         }
     }
     fn bound_key(&self, score: f64) -> f64 {
@@ -923,9 +933,16 @@ impl Wrapper<'_, '_> {
             .zip(&snaps)
             .map(|(member, snap)| Performer::from_member(self.env.master, member, snap.as_ref()))
             .collect();
-        let mut details = Vec::new();
-        let mut summaries = Vec::new();
-        for (index, (chart, music)) in self.charts.iter().zip(self.music).enumerate() {
+        if self.replay.as_ref().is_none_or(|replay| replay.team != key) {
+            self.replay = Some(SectionReplay {
+                team: key,
+                details: Vec::with_capacity(self.charts.len()),
+                summaries: Vec::with_capacity(self.charts.len()),
+                samples: Vec::new(),
+            });
+        }
+        let replay = self.replay.as_mut().unwrap();
+        for (index, (chart, music)) in self.charts.iter().zip(self.music).enumerate().skip(replay.details.len()) {
             if crate::clock::deadline_expired(deadline) {
                 return Ok(None);
             }
@@ -949,6 +966,7 @@ impl Wrapper<'_, '_> {
                     window: self.plan.window_traces[index].as_ref(),
                     deadline,
                 },
+                &mut replay.samples,
             )? else {
                 return Ok(None);
             };
@@ -967,16 +985,17 @@ impl Wrapper<'_, '_> {
                         / (rows.len() / 120) as f64
                 })
                 .collect();
-            details.push(json!({"power":power.total,"slotPowers":power.slots,"detail":{"scores":live::summarize(power.total as i32, scores),"sectionPerformance":summary,
+            replay.details.push(json!({"power":power.total,"slotPowers":power.slots,"detail":{"scores":live::summarize(power.total as i32, scores),"sectionPerformance":summary,
                 "justWindow":summary.window}}));
-            summaries.push(summary);
+            replay.summaries.push(summary);
         }
-        let exact = self.plan.rank(&summaries, &details);
+        let replay = self.replay.take().unwrap();
+        let exact = self.plan.rank(&replay.summaries, &replay.details);
         if self.scores.len() >= (2048 / self.charts.len()).clamp(8, 128) {
             let first = self.scores.keys().next().cloned().unwrap();
             self.scores.remove(&first);
         }
-        self.scores.insert(key, exact.clone());
+        self.scores.insert(replay.team, exact.clone());
         Ok(Some(exact))
     }
 }
@@ -988,6 +1007,7 @@ impl Drop for Wrapper<'_, '_> {
             metrics: std::mem::take(&mut self.metrics),
             ceilings: std::mem::take(&mut self.just_ceil_cache),
             scores: std::mem::take(&mut self.scores),
+            replay: self.replay.take(),
         }));
     }
 }

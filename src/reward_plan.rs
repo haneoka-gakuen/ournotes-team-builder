@@ -1011,9 +1011,7 @@ impl Objective for Ranked<'_> {
         match &mut self.source {
             Source::Ordinary(source) => {
                 let feasible = source.meets_minimum_rank(team, power, minimum)?;
-                if self.context.route.kind == RouteKind::Live {
-                    crate::progress::checked_reward_team();
-                }
+                crate::progress::checked_reward_team();
                 Ok(feasible)
             }
             Source::Gekiso(source) => {
@@ -1194,6 +1192,11 @@ impl Objective for Ranked<'_> {
         self.source.view().preserve_snap_options()
     }
     fn bound(&mut self, totals: Totals) -> f64 {
+        if matches!((&self.source, self.context.plan.minimum_rank),
+            (Source::Ordinary(source), Some(minimum)) if source.rank_bound_misses(totals, minimum))
+        {
+            return f64::NEG_INFINITY;
+        }
         let raw = self.source.objective().bound(totals);
         let mut bonuses = self.bonus_max;
         bonuses[self.anchor] = bonuses[self.anchor].min(totals.bonus);
@@ -1207,6 +1210,11 @@ impl Objective for Ranked<'_> {
         assigned: &[i32],
         from: usize,
     ) -> f64 {
+        if matches!((&self.source, self.context.plan.minimum_rank),
+            (Source::Ordinary(source), Some(minimum)) if source.rank_bound_misses(totals, minimum))
+        {
+            return f64::NEG_INFINITY;
+        }
         let rewards = self.cheap_assignment_rewards(members, totals, assigned, from);
         let score = if self.needs_score_upper(rewards) {
             self.ranking_score_upper(members, totals, assigned, from).unwrap_or(f64::INFINITY)
@@ -1398,6 +1406,13 @@ impl Objective for Ranked<'_> {
         from: usize,
         _limit: f64,
     ) -> Option<f64> {
+        if let (Source::Ordinary(source), Some(minimum)) = (&mut self.source, self.context.plan.minimum_rank) {
+            if source.rank_bound_misses(totals, minimum)
+                || source.assignment_misses_rank(members, assigned, from, totals.power, minimum)
+            {
+                return Some(f64::NEG_INFINITY);
+            }
+        }
         let floor = self.raw_floor;
         let raw = self
             .source

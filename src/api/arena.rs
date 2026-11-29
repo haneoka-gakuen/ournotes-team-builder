@@ -2,6 +2,13 @@
 use super::*;
 use crate::{gekiso, gekiso_objective, search};
 
+pub(super) struct Prepared {
+    pub charts: Vec<gekiso::Chart>,
+    pub music: Vec<power::Music>,
+    pub compiled: Vec<Chart>,
+    arena: bool,
+}
+
 fn scoped_input(input: &Value) -> Value {
     Value::Object(input.as_object().unwrap().iter().filter(|(key, _)| key.as_str() != "charts")
         .map(|(key, value)| (key.clone(), value.clone())).collect())
@@ -184,21 +191,26 @@ impl Engine {
             (None, songs, sources)
         };
         let (engine, scoped_input) = view.as_ref().map_or((&*self, input), |(engine, input)| (engine, input));
-        let master = &engine.master;
-        let _slots = crate::objectives::slot_table_scope();
-        let request = &scoped_input["request"];
-        let goal = &request["goal"];
-        if goal["criterion"] != "mean" || goal["opponents"].is_array() {
-            return Err("arena-shared-mean-required".into());
-        }
-        let cards = search_box(master, request)?;
-        crate::progress::keys(&cards.members, &cards.snaps);
-        let player = power::player_state(master, &request["player"]);
+        let mut prepared = engine.prepare_arena(scoped_input, &songs, &sources)?;
+        prepared.arena = arena;
+        let mut result = engine.run_prepared_arena(scoped_input, &songs, &mut prepared, started, now, None)?;
+        result["cachedCharts"] = json!(self.cached_chart_keys());
+        Ok(result)
+    }
+
+    pub(super) fn prepare_arena(
+        &self,
+        input: &Value,
+        songs: &[Value],
+        sources: &[Source],
+    ) -> Result<Prepared, String> {
+        let master = &self.master;
+        let goal = &input["request"]["goal"];
         let accuracy = serde::Deserialize::deserialize(&goal["accuracy"]).map_err(|e| e.to_string())?;
         let ranks = gekiso_ranks(goal);
-        let jobs: Vec<_> = songs.iter().zip(&sources).collect();
-        let cached_charts = &engine.charts;
-        let cached_sources = &engine.sources;
+        let jobs: Vec<_> = songs.iter().zip(sources).collect();
+        let cached_charts = &self.charts;
+        let cached_sources = &self.sources;
         let prepared = crate::parallel::map(&jobs, |&(song, source)| {
             let id = master::int(&song["songId"]);
             let difficulty = master::int(&song["difficulty"]);
@@ -231,6 +243,29 @@ impl Engine {
             music.push(view);
             compiled.push(data);
         }
+        Ok(Prepared { charts, music, compiled, arena: false })
+    }
+
+    pub(super) fn run_prepared_arena(
+        &self,
+        input: &Value,
+        songs: &[Value],
+        prepared: &mut Prepared,
+        started: f64,
+        now: &dyn Fn() -> f64,
+        proof: Option<&mut gekiso_objective::SharedProof>,
+    ) -> Result<Value, String> {
+        let _slots = crate::objectives::slot_table_scope();
+        let request = &input["request"];
+        let goal = &request["goal"];
+        if goal["criterion"] != "mean" || goal["opponents"].is_array() || songs.is_empty() {
+            return Err("arena-shared-mean-required".into());
+        }
+        let master = &self.master;
+        let cards = search_box(master, request)?;
+        crate::progress::keys(&cards.members, &cards.snaps);
+        let player = power::player_state(master, &request["player"]);
+        let Prepared { charts, music, compiled, arena } = prepared;
         let deadline = request["deadline"].as_f64().unwrap_or_else(|| {
             request["timeLimitMs"]
                 .as_f64()
@@ -244,9 +279,15 @@ impl Engine {
                 master::int(&request["shard"]["count"]) as usize,
             )
         });
+        let single = proof.is_some() && songs.len() == 1 && request["aggregation"] != "mean";
+        let song = if single { songs[0].clone() } else { Value::Null };
+        let encode = |hit: &search::Hit| {
+            let mut value = arena_hit(hit, songs, compiled, &cards.members, &cards.snaps);
+            if single { value["aggregate"]["songs"][0].take() } else { value }
+        };
         let mut publish = |hits: &[search::Hit]| {
             crate::progress::emit_document(
-                &json!({"song":null,"hits":hits.iter().map(|hit|arena_hit(hit, &songs, &compiled, &cards.members, &cards.snaps)).collect::<Vec<_>>()}),
+                &json!({"song":song,"hits":hits.iter().map(&encode).collect::<Vec<_>>()}),
             );
         };
         let minimum_just_window = crate::just_window::Policy::read(goal)?;
@@ -280,8 +321,8 @@ impl Engine {
                 generation: crate::cancellation_generation(),
                 window_policy: minimum_just_window,
             },
-            charts: &mut charts,
-            music: &music,
+            charts,
+            music,
             seeds: (0..master::int(&goal["seeds"]).max(0)).collect(),
             k: master::number(&request["k"], 1.0).max(1.0) as usize,
             deadline,
@@ -293,18 +334,19 @@ impl Engine {
             cooperative_floor: self.trusted_scores
                 && request["cooperativeFloor"] == true
                 && request["noFloor"] != true
-                && minimum_just_window.is_none_or(|policy| arena && !policy.partial)
+                && minimum_just_window.is_none_or(|policy| *arena && !policy.partial)
                 && master::number(&request["k"], 1.0) == 1.0,
             floor,
             on_candidate: Some(&mut publish),
             sections: None,
+            proof,
         })?;
         let hits: Vec<_> = output
             .hits
             .iter()
-            .map(|hit| arena_hit(hit, &songs, &compiled, &cards.members, &cards.snaps))
+            .map(encode)
             .collect();
-        let mut result = json!({"results":[{"song":null,"hits":hits,"proven":output.proven,"bound":output.bound,"stats":output.stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,"stopReason":if output.proven {"complete"} else if now() >= deadline {"budget"} else {"cancelled"}});
+        let mut result = json!({"results":[{"song":song,"hits":hits,"proven":output.proven,"bound":output.bound,"stats":output.stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,"stopReason":if output.proven {"complete"} else if now() >= deadline {"budget"} else {"cancelled"}});
         if seeded {
             result["results"][0]["floor"] = json!(floor);
         }

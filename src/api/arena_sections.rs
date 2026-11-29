@@ -14,12 +14,15 @@ pub(super) struct Cache {
     key: Value,
     sources: Vec<Source>,
     baseline: Option<Value>,
+    baseline_proof: gekiso_objective::SharedProof,
+    section_proof: gekiso_objective::SharedProof,
     references: Vec<Summary>,
     targets: Vec<Option<gekiso::sections::OpponentSamples>>,
     parts: Vec<Value>,
     traces: Vec<Option<crate::just_window::Trace>>,
+    reference_samples: Vec<gekiso::sections::Observation>,
     plan: Option<Plan>,
-    charts: Vec<gekiso::Chart>,
+    prepared: Option<super::arena::Prepared>,
     completed: Option<Value>,
 }
 pub(super) struct Multiple {
@@ -385,7 +388,7 @@ impl Engine {
                 .as_f64()
                 .map_or(f64::INFINITY, |ms| started + ms)
         });
-        let (mut scoped, mut scoped_input, songs, sources) =
+        let (scoped, mut scoped_input, songs, sources) =
             if input["request"]["songRules"].is_object() {
                 let (mut view, projected) = self.song_rule_view(input)?;
                 view.arena_view(&projected)?
@@ -455,12 +458,15 @@ impl Engine {
                     key,
                     sources: sources.clone(),
                     baseline: None,
+                    baseline_proof: Default::default(),
+                    section_proof: Default::default(),
                     references: Vec::new(),
                     targets: Vec::new(),
                     parts: Vec::new(),
                     traces: Vec::new(),
+                    reference_samples: Vec::new(),
                     plan: None,
-                    charts: Vec::new(),
+                    prepared: None,
                     completed: None,
                 })
             });
@@ -495,31 +501,10 @@ impl Engine {
                 scoped_input["request"][key] = Value::Null;
             }
             let replay_deadline = crate::clock::preparation_deadline();
-            let mut charts = Vec::new();
-            let mut compiled = Vec::new();
-            let mut music = Vec::new();
-            for (song, source) in songs.iter().zip(&sources) {
-                let item = &scoped.master.songs[&master::int(&song["songId"])];
-                let level = item
-                    .difficulties
-                    .iter()
-                    .find(|row| row.difficulty == master::int(&song["difficulty"]))
-                    .ok_or("unknown difficulty")?;
-                let view = power::music_view(&scoped.master, item.id, None)?;
-                let mut chart = gekiso::Chart::new(
-                    &scoped.master,
-                    source,
-                    level.play_level,
-                    item.missions.clone(),
-                    serde_json::from_value(input["request"]["goal"]["accuracy"].clone())
-                        .map_err(|e| e.to_string())?,
-                    gekiso_ranks(&input["request"]["goal"]),
-                )?;
-                chart.music_type = view.music_type;
-                charts.push(chart);
-                compiled.push(chart::compile(&scoped.master, item, level, source));
-                music.push(view);
+            if cache.prepared.is_none() {
+                cache.prepared = Some(scoped.prepare_arena(&scoped_input, &songs, &sources)?);
             }
+            let prepared = cache.prepared.as_mut().unwrap();
             let versus = !master::rows(&options["opponents"]).is_empty();
             let requested = master::int(&input["request"]["goal"]["seeds"]);
             let samples = if requested > 0 { requested } else { 32 };
@@ -550,7 +535,7 @@ impl Engine {
                     ..Performer::default()
                 }
             }));
-            let random = charts
+            let random = prepared.charts
                 .iter()
                 .any(|chart| gekiso::replay_random(&scoped.master, chart, &possible));
             scoped_input["request"]["goal"]["seeds"] = json!(if random { samples } else { 0 });
@@ -565,11 +550,14 @@ impl Engine {
                 }
                 value
             } else {
-                if let Some(previous) = &cache.baseline {
-                    scoped_input["request"]["seeds"] = previous["overall"].clone();
+                let value = crate::progress::section_reference(|| {
+                    scoped.run_prepared_arena(
+                        &scoped_input, &songs, prepared, started, now, Some(&mut cache.baseline_proof),
+                    )
+                })?;
+                if value["stopReason"] == "complete" {
+                    cache.baseline_proof = Default::default();
                 }
-                let value =
-                    crate::progress::section_reference(|| scoped.run(&scoped_input, started, now))?;
                 cache.baseline = Some(value.clone());
                 value
             };
@@ -580,6 +568,7 @@ impl Engine {
             if baseline["stopReason"] != "complete" || (cache.plan.is_none() && now() >= deadline) {
                 return Ok(pending_reference(baseline, now() - started));
             }
+            let super::arena::Prepared { charts, music, compiled, .. } = prepared;
             let reference_team = json!({"members":reference["members"],"snaps":reference["snaps"],"leader":reference["members"][0]});
             let mut targets = cache.targets.clone();
             let mut references = cache.references.clone();
@@ -631,6 +620,7 @@ impl Engine {
                         window: trace.as_ref(),
                         deadline: replay_deadline,
                     },
+                    &mut cache.reference_samples,
                 )? else {
                     return Ok(pending_reference(baseline, now() - started));
                 };
@@ -658,6 +648,7 @@ impl Engine {
                 cache.parts = reference_parts.clone();
                 cache.traces = window_traces.clone();
             }
+            let new_plan = cache.plan.is_none();
             let mut plan = cache.plan.take().unwrap_or_else(|| Plan {
                 reuse: RefCell::new(None),
                 incumbents: RefCell::new(Vec::new()),
@@ -702,7 +693,7 @@ impl Engine {
             let k = master::number(&request["k"], 1.0).max(1.0) as usize;
             let mut publish = |hits: &[search::Hit]| {
                 crate::progress::emit_document(
-                    &json!({"song":if shared {Value::Null}else{songs[0].clone()},"hits":hits.iter().map(|hit|section_hit(hit,&songs,&compiled,&cards.members,&cards.snaps,reference,shared)).collect::<Vec<_>>()}),
+                    &json!({"song":if shared {Value::Null}else{songs[0].clone()},"hits":hits.iter().map(|hit|section_hit(hit,&songs,compiled,&cards.members,&cards.snaps,reference,shared)).collect::<Vec<_>>()}),
                 )
             };
             let search_seeds = if random {
@@ -714,11 +705,12 @@ impl Engine {
             for row in &mut Arc::make_mut(&mut bound_master.live).gekiso.ranks {
                 row[3] = 0;
             }
-            if cache.charts.is_empty() {
-                for chart in &mut charts {
-                    chart.range_percent.fill(0);
+            if new_plan {
+                for chart in charts.iter_mut() {
+                    let mut base = chart.converted_judgements(&chart.judgements).unwrap();
+                    base.range_percent.fill(0);
+                    *chart = base;
                 }
-                cache.charts = charts;
             }
             let output = gekiso_objective::search_shared(gekiso_objective::SharedInput {
                 env: gekiso_objective::Environment {
@@ -737,8 +729,8 @@ impl Engine {
                     generation: crate::cancellation_generation(),
                     window_policy: crate::just_window::Policy::read(&request["goal"])?,
                 },
-                charts: &mut cache.charts,
-                music: &music,
+                charts,
+                music,
                 seeds: search_seeds,
                 k,
                 deadline,
@@ -751,6 +743,7 @@ impl Engine {
                 floor: f64::NEG_INFINITY,
                 on_candidate: Some(&mut publish),
                 sections: Some(&plan),
+                proof: Some(&mut cache.section_proof),
             });
             if let Ok(output) = &output {
                 *plan.incumbents.borrow_mut() = output.hits.clone();
@@ -774,7 +767,7 @@ impl Engine {
                     section_hit(
                         hit,
                         &songs,
-                        &compiled,
+                        compiled,
                         &cards.members,
                         &cards.snaps,
                         reference,
@@ -791,7 +784,8 @@ impl Engine {
             if value["stopReason"] == "complete" {
                 cache.completed = Some(value.clone());
                 cache.plan = None;
-                cache.charts.clear();
+                cache.section_proof = Default::default();
+                cache.prepared = None;
                 cache.references.clear();
                 cache.targets.clear();
                 cache.parts.clear();

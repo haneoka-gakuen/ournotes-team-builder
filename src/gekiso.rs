@@ -711,6 +711,19 @@ pub fn context_fixed(
                 (seeds[0], false, None),
             )?;
             chart.fixed_life(&mut initial);
+            let whole = uses_full_replay(master, chart, seeds);
+            let (start, end) = if whole { (0, chart.play.frames.len()) } else { chart.span };
+            let mut from = start;
+            if let Some(frame) = chart.lottery_prefix_frame().map(|frame| frame.min(end)).filter(|&frame| frame > start) {
+                let mut prefix = initial.clone();
+                prefix.score.score.calculator.factors_only = true;
+                prefix.live_life = whole.then(Vec::new);
+                advance_context(&mut prefix, chart, start, frame)?;
+                if prefix.random.draws == 0 {
+                    initial = prefix;
+                    from = frame;
+                }
+            }
 
             batch
                 .iter()
@@ -722,7 +735,7 @@ pub fn context_fixed(
                         &[seed],
                         false,
                         false,
-                        Some(&initial),
+                        Some((&initial, from)),
                     )
                     .map(|(context, _)| Arc::new(context))
                 })
@@ -1168,6 +1181,33 @@ pub(crate) fn converter_context(master: &Master, view: &Master, chart: &Chart, d
         factor_peak: 0.0, rush_changes: 0, rush_trace: None, seeds: 1, draws: Vec::new(), nominal: None }))
 }
 
+fn advance_context(model: &mut Model<'_>, chart: &Chart, from: usize, end: usize) -> Result<(), String> {
+    let sparse = model.sparse_inputs();
+    let next = sparse.then(|| chart.sparse_inputs());
+    let generation = crate::cancellation_generation();
+    let (mut k, mut until, mut quiet, mut visited) = (from, 0, 0, 0usize);
+    while k < end {
+        if visited & 63 == 0 && generation != crate::cancellation_generation() {
+            return Err("cancelled".into());
+        }
+        visited += 1;
+        if k < until {
+            let next = until.min(end);
+            model.idle_frames(&chart.play.frames[k..next])?;
+            k = next;
+            continue;
+        }
+        let frame = &chart.play.frames[k];
+        model.frame(frame.time_ms, &frame.judged, chart.play.dt[k])?;
+        quiet = if sparse && model.inputs_settled() { quiet + 1 } else { 0 };
+        if quiet >= 2 {
+            until = chart.idle_until(model, k, next.unwrap()[k + 1]);
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
 fn context_fixed_observed<'a>(
     master: &'a Master,
     chart: &Chart,
@@ -1175,7 +1215,7 @@ fn context_fixed_observed<'a>(
     seeds: &[i32],
     observe_rush: bool,
     trace_rush: bool,
-    template: Option<&Model<'a>>,
+    template: Option<(&Model<'a>, usize)>,
 ) -> Result<(Context, Vec<bool>), String> {
     let n = chart.notes.len();
     let mut rush_support = vec![false; if observe_rush { n } else { 0 }];
@@ -1190,7 +1230,8 @@ fn context_fixed_observed<'a>(
     };
     let reduced: Vec<_> = deck.iter().map(Performer::gekiso_only).collect();
     let mut factor_commands = 0;
-    let whole=uses_full_replay(master,chart,seeds)||template.is_some_and(|model|model.live_life.is_some());
+    let whole=uses_full_replay(master,chart,seeds)||template.is_some_and(|(model, _)|model.live_life.is_some());
+    let (start, end) = if whole { (0, chart.play.frames.len()) } else { chart.span };
     let mut life=whole.then(||vec![master.live.life_base as i32;n]);
     let mut live_life=whole.then(||vec![master.live.life_base as i32;chart.full.events.len()]);
     let mut factor_peak = 0.0_f64;
@@ -1221,36 +1262,20 @@ fn context_fixed_observed<'a>(
     } else {
         None
     };
-    let template = template.or(initial.as_ref());
+    let template = template.or_else(|| initial.as_ref().map(|model| (model, start)));
     for &seed in &runs {
-        let mut model = if let Some(template) = template {
+        let (mut model, from) = if let Some((template, from)) = template {
             let mut model = template.clone();
             model.random = Random::new(seed);
-            model
+            (model, from)
         } else {
-            make_model(seed)?
+            (make_model(seed)?, start)
         };
         model.score.score.calculator.factors_only = true;
-        model.live_life=whole.then(Vec::new);
-        let sparse = model.sparse_inputs();
-        let next = sparse.then(|| chart.sparse_inputs());
-        let (mut until, mut quiet) = (0, 0);
-        let (mut k, end) = if whole { (0, chart.play.frames.len()) } else { chart.span };
-        while k < end {
-            if k < until {
-                let next = until.min(end);
-                model.idle_frames(&chart.play.frames[k..next])?;
-                k = next;
-                continue;
-            }
-            let frame = &chart.play.frames[k];
-            model.frame(frame.time_ms, &frame.judged, chart.play.dt[k])?;
-            quiet = if sparse && model.inputs_settled() { quiet + 1 } else { 0 };
-            if quiet >= 2 {
-                until = chart.idle_until(&model, k, next.unwrap()[k + 1]);
-            }
-            k += 1;
+        if from == start {
+            model.live_life = whole.then(Vec::new);
         }
+        advance_context(&mut model, chart, from, end)?;
         if let Some(lives)=&mut live_life {
             for (event,&(_,at)) in chart.full.events.iter().enumerate() {
                 if let Some(&(_,life))=model.live_life.as_ref().unwrap().iter().find(|&&(time,_)|time==at){lives[event]=life;}
