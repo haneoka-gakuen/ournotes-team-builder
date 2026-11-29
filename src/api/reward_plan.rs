@@ -38,6 +38,7 @@ impl Engine {
             cal["k"] = json!(1);
             cal["goal"]["songs"] = json!(auto.songs);
             cal["goal"]["route"] = json!("challenge");
+            cal["goal"].as_object_mut().unwrap().remove("skipRank");
             cal["goal"]["consumption"] = json!(auto.consumption);
             cal["goal"]["ranking"] = json!("primary");
             cal["goal"]["gekiso"] = Value::Null;

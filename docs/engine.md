@@ -43,6 +43,8 @@ Rewards settle with the client's integer rules before outcomes are compared:
 - PT follows `CalculateEventPoint`: signed Int32 arithmetic on `10000 + bonus`, rank points and the event-point multiplier, divided by 10000 toward zero.
 - Item rewards follow `ApplyEventBonus`: Int64 products of Int32 inputs, divided toward zero and capped at Int32 maximum per row, before the row's selection probability applies.
 
+An event search with `route: "skip"` accepts `skipRank` (C through SS, ranks 3–7) for exactly one song and difficulty. The supplied historical rank sets the payout for every candidate, including its CP, and a challenge skip requires a song from that event. Requests without `skipRank` retain the configured default. For fixed-team settlement, supply the same rank as `request.event.skipRank` with one chart. Explicit `rewardPlan.minimumRank` and `rewardPlan.restart.rank` targets also accept ranks 3–7. Automatic settlement uses the release's score thresholds and payout rows.
+
 `rewardPlan.criterion` is `mean` (settle each outcome, then average) or `max` (the greatest reward tuple over all observed outcomes and 120 skill orders). Rewards not listed in the plan do not take part in comparison.
 
 `rewardPlan.tieBreak: "score"` compares average score and then total power after every configured reward level; `"power"` compares only power. These additional `rewardRanking` entries are exact fractions. Shared-song searches use their equal-weight means across charts. Omitting `tieBreak` retains reward-only ranking.

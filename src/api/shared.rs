@@ -1472,7 +1472,6 @@ impl Engine {
                             snaps: &cards.snaps,
                             k,
                             floor: f64::NEG_INFINITY,
-                            skip_rank: self.master.params.skip_rank,
                             observations: 120
                                 * if battle {
                                     master::int(&goal["gekiso"]["luckSamples"]).max(1) as usize

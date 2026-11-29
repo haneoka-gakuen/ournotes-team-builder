@@ -33,6 +33,11 @@ impl Cursor {
         })
     }
 
+    pub(crate) fn with_reward_route(mut self, route: Option<crate::event::Route>) -> Self {
+        self.inventory.reward_route = route;
+        self
+    }
+
     /// Try well-equipped alternatives early when the very first lineup alone has a wide
     /// snapshot search. The ordinary cursor still visits all legal formations.
     pub(crate) fn seed_large_box(mut self, master: &Master) -> Self {
