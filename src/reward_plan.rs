@@ -81,7 +81,7 @@ impl Restart {
         let mut sorted = rows.to_vec();
         sorted.sort_by(|a, b| b.0.cmp(&a.0));
         let mut reached = 0u64;
-        for (rank, count) in sorted {
+        for (rank, count) in sorted.into_iter().filter(|(rank, _)| PLAYER_SCORE_RANKS.contains(rank)) {
             reached += count;
             if reached * 100 >= total * self.chance as u64 { return Some(rank); }
         }
@@ -1609,6 +1609,9 @@ mod tests {
         assert_eq!(Restart { rank: None, chance: 100 }.rank(&rows), Some(5));
         assert_eq!(Restart { rank: Some(7), chance: 25 }.rank(&rows), Some(7));
         assert_eq!(Restart { rank: Some(7), chance: 25 }.rank(&[(6, 120)]), None);
-        assert_eq!(Restart { rank: None, chance: 100 }.rank(&[(2, 120)]), Some(2));
+        assert_eq!(Restart { rank: None, chance: 1 }.rank(&[(2, 120)]), None);
+        let mixed = [(3, 30), (2, 90)];
+        assert_eq!(Restart { rank: None, chance: 25 }.rank(&mixed), Some(3));
+        assert_eq!(Restart { rank: None, chance: 26 }.rank(&mixed), None);
     }
 }
