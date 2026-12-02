@@ -12,6 +12,8 @@ use rustc_hash::FxHashMap as HashMap;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 
+pub(crate) const PLAYER_SCORE_RANKS: std::ops::RangeInclusive<i32> = 3..=7;
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ManualEffect {
@@ -390,9 +392,17 @@ pub enum RouteKind {
     Challenge,
     Skip,
 }
+
+impl RouteKind {
+    pub(crate) fn uses_challenge_points(self, consumption: i32) -> bool {
+        self == Self::Challenge || (self == Self::Skip && consumption > 10)
+    }
+}
+
 #[derive(Clone)]
 pub struct Route {
     pub kind: RouteKind,
+    pub skip_rank: i32,
     pub rate: f64,
     pub reward_rate: f64,
     cp_rate: Option<i32>,
@@ -446,8 +456,7 @@ impl Route {
             .events
             .get(&event_id)
             .ok_or_else(|| format!("unknown-event:{event_id}"))?;
-        let challenge =
-            kind == RouteKind::Challenge || (kind == RouteKind::Skip && consumption > 10);
+        let challenge = kind.uses_challenge_points(consumption);
         let table = if challenge {
             &master.challenge_boosts
         } else {
@@ -469,6 +478,7 @@ impl Route {
         };
         let mut route = Self {
             kind,
+            skip_rank: master.params.skip_rank,
             rate,
             reward_rate,
             cp_rate: (!challenge).then(|| i32(rate)),
@@ -697,7 +707,6 @@ pub struct EventObjective {
     pub chart: Option<Chart>,
     pub route: Route,
     pub points_measure: bool,
-    pub skip_rank: i32,
     pub cp_weight: f64,
     pub exchange: Option<(f64, f64)>,
     pub score_cap: f64,
@@ -801,7 +810,6 @@ impl EventObjective {
             chart: chart.filter(|_| played).cloned(),
             route,
             points_measure,
-            skip_rank: master.params.skip_rank,
             cp_weight,
             exchange,
             score_cap,
@@ -1682,7 +1690,7 @@ impl Objective for EventObjective {
         if let Some(core) = &self.core {
             self.reward_bound(t.bonus, self.rank_bound(core.score_high(t)))
         } else {
-            self.value_upper(t.bonus, self.skip_rank) + self.tie * self.other_upper(t.skill, self.skip_rank)
+            self.value_upper(t.bonus, self.route.skip_rank) + self.tie * self.other_upper(t.skill, self.route.skip_rank)
         }
     }
     fn cheap_assignment_bound(
@@ -1881,14 +1889,14 @@ impl Objective for EventObjective {
                 .min(self.score_cap);
             Some(self.mean_bound(t.bonus, other, score))
         } else {
-            Some(self.value(t.bonus, self.skip_rank) + self.tie * self.other(other, self.skip_rank))
+            Some(self.value(t.bonus, self.route.skip_rank) + self.tie * self.other(other, self.route.skip_rank))
         }
     }
     fn interval(&mut self, team: &Team, t: Totals) -> (f64, f64) {
         let other = self.other_bonus(team);
         let Some(core) = &self.core else {
             let key =
-                self.value(t.bonus, self.skip_rank) + self.tie * self.other(other, self.skip_rank);
+                self.value(t.bonus, self.route.skip_rank) + self.tie * self.other(other, self.route.skip_rank);
             return (key, key);
         };
         let rank = self.rank(core.score_low(t));
@@ -1922,12 +1930,13 @@ impl Objective for EventObjective {
                 })
         } else { None };
         let Some(core) = &mut self.core else {
-            let mean = self.value(bonus, self.skip_rank);
-            let direct = self.direct(bonus, self.skip_rank);
-            let other_mean = self.other(other, self.skip_rank);
+            let rank = self.route.skip_rank;
+            let mean = self.value(bonus, rank);
+            let direct = self.direct(bonus, rank);
+            let other_mean = self.other(other, rank);
             return Ok(Exact {
                 key: mean + self.tie * other_mean,
-                detail: json!({"mean":mean,"bonus":bonus,"directMean":direct,"otherMean":other_mean,"directMin":direct,"directMax":direct,"challengePoints":self.route.cp(self.skip_rank)}),
+                detail: json!({"mean":mean,"bonus":bonus,"directMean":direct,"otherMean":other_mean,"directMin":direct,"directMax":direct,"challengePoints":self.route.cp(rank)}),
             });
         };
         #[cfg(debug_assertions)]
@@ -2491,18 +2500,20 @@ impl Objective for SkipTie {
         self.event.snap_bonus[s]
     }
     fn bound(&mut self, t: Totals) -> f64 {
-        if self.event.reward_bound(t.bonus, self.event.skip_rank) < self.target {
+        let rank = self.event.route.skip_rank;
+        if self.event.reward_bound(t.bonus, rank) < self.target {
             f64::NEG_INFINITY
         } else {
-            self.event.other_upper(t.skill, self.event.skip_rank)
+            self.event.other_upper(t.skill, rank)
         }
     }
     fn interval(&mut self, team: &Team, t: Totals) -> (f64, f64) {
-        let primary = self.event.value(t.bonus, self.event.skip_rank)
-            + self.event.tie * self.event.other(t.skill, self.event.skip_rank);
+        let rank = self.event.route.skip_rank;
+        let primary = self.event.value(t.bonus, rank)
+            + self.event.tie * self.event.other(t.skill, rank);
         let key = if primary == self.target {
             self.event
-                .other(self.event.other_bonus(team), self.event.skip_rank)
+                .other(self.event.other_bonus(team), rank)
         } else {
             f64::NEG_INFINITY
         };

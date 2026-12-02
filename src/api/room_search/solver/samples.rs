@@ -1,3 +1,4 @@
+use super::super::reward::Units;
 use crate::gekiso::room;
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -13,6 +14,18 @@ pub(crate) struct Draw {
 pub(crate) enum Objective {
     MeanScore,
     SsRate,
+    EventPoints,
+    EventBadges,
+}
+
+impl Objective {
+    pub(crate) fn reward_axis(self) -> Option<usize> {
+        match self {
+            Self::EventPoints => Some(0),
+            Self::EventBadges => Some(2),
+            _ => None,
+        }
+    }
 }
 
 /// The complete trace for sample zero is also the single-replay API result.
@@ -20,6 +33,7 @@ pub(crate) enum Objective {
 pub(super) struct SampleScores {
     pub first: room::Replay,
     pub count: usize,
+    pub rewards: Vec<Units>,
     sum: i64,
     seat_sums: Vec<i64>,
     hits: usize,
@@ -28,9 +42,10 @@ pub(super) struct SampleScores {
 }
 
 impl SampleScores {
-    pub fn first(first: room::Replay, hit: bool) -> Self {
+    pub fn first(first: room::Replay, hit: bool, rewards: Vec<Units>) -> Self {
         Self {
             count: 1,
+            rewards,
             sum: first.total,
             seat_sums: first.scores.iter().map(|&score| i64::from(score)).collect(),
             hits: usize::from(hit),
@@ -40,7 +55,12 @@ impl SampleScores {
         }
     }
 
-    pub fn add(&mut self, replay: &room::Replay, hit: bool) {
+    pub fn add(&mut self, replay: &room::Replay, hit: bool, rewards: Vec<Units>) {
+        for (total, units) in self.rewards.iter_mut().zip(rewards) {
+            for (sum, reward) in total.iter_mut().zip(units) {
+                *sum += reward;
+            }
+        }
         self.count += 1;
         self.sum += replay.total;
         self.hits += usize::from(hit);
@@ -51,11 +71,20 @@ impl SampleScores {
         self.max = self.max.max(replay.total);
     }
 
+    pub fn reward_sum(&self, axis: usize) -> i128 {
+        self.rewards.iter().map(|units| units[axis]).sum()
+    }
+
     pub fn cmp(&self, other: &Self, objective: Objective) -> Ordering {
         debug_assert_eq!(self.count, other.count);
         match objective {
             Objective::MeanScore => (self.sum, self.hits).cmp(&(other.sum, other.hits)),
             Objective::SsRate => (self.hits, self.sum).cmp(&(other.hits, other.sum)),
+            Objective::EventPoints | Objective::EventBadges => {
+                let axis = objective.reward_axis().unwrap();
+                (self.reward_sum(axis), self.sum, self.hits)
+                    .cmp(&(other.reward_sum(axis), other.sum, other.hits))
+            }
         }
     }
 
@@ -69,6 +98,10 @@ impl SampleScores {
             Objective::MeanScore if self.count == 1 => json!(self.sum),
             Objective::MeanScore => json!(self.mean(self.sum)),
             Objective::SsRate => json!(self.hits as f64 / self.count as f64),
+            Objective::EventPoints | Objective::EventBadges => {
+                json!(self.reward_sum(objective.reward_axis().unwrap()) as f64
+                    / (10_000.0 * self.count as f64))
+            }
         }
     }
 

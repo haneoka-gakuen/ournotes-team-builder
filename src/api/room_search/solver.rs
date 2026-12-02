@@ -1,6 +1,6 @@
 //! Incremental Cartesian search with the same joint sample set for every room.
 mod samples;
-use super::Candidate;
+use super::{reward::EventRoom, Candidate};
 use crate::{
     gekiso::{room, Chart},
     master::Master,
@@ -38,6 +38,8 @@ pub(crate) struct Search {
     samples: Vec<Vec<Draw>>,
     objective: Objective,
     ss: Option<i64>,
+    grades: Option<Vec<(usize, i64)>>,
+    reward_maxima: Vec<i128>,
     // The probe or Cartesian cursor stays in place until every sample is included.
     partial: Option<SampleScores>,
     candidates: Vec<Vec<Candidate>>,
@@ -69,6 +71,7 @@ impl Search {
         samples: Vec<Vec<Draw>>,
         objective: Objective,
         ss: Option<i64>,
+        grades: Option<Vec<(usize, i64)>>,
     ) -> Result<Self, String> {
         let n = samples.first().ok_or("empty room sample set")?.len();
         if !(2..=5).contains(&n) || samples.iter().any(|sample| sample.len() != n) {
@@ -87,6 +90,8 @@ impl Search {
             samples,
             objective,
             ss,
+            grades,
+            reward_maxima: vec![i128::MIN; n],
             partial: None,
             candidates: (0..n).map(|_| Vec::new()).collect(),
             best: None,
@@ -106,6 +111,11 @@ impl Search {
 
     pub(crate) fn push_candidate(&mut self, seat: usize, candidate: Candidate) {
         debug_assert!(matches!(self.phase, Phase::Inventory));
+        if let Some(axis) = self.objective.reward_axis() {
+            self.reward_maxima[seat] = self.reward_maxima[seat].max(
+                candidate.rewards.as_ref().unwrap().max(axis)
+            );
+        }
         self.candidates[seat].push(candidate);
         let size = self.candidates[seat].len();
         if let Some(best) = &self.best {
@@ -150,7 +160,7 @@ impl Search {
         let remaining = &product - &self.evaluated;
         self.phase = if self.evaluated == product {
             Phase::Complete
-        } else if self.samples.len() == 1 && bound_cost < remaining * n {
+        } else if self.grades.is_none() && self.samples.len() == 1 && bound_cost < remaining * n {
             self.bounds = Some(Bounds {
                 scores: vec![Vec::new(); n],
                 seat_max: vec![i32::MIN; n],
@@ -183,10 +193,16 @@ impl Search {
             .collect();
         let replay = room::replay_mixed(master, &charts, &seats)?;
         let hit = self.ss.is_some_and(|line| replay.total >= line);
+        let rewards = self.grades.as_ref().map_or_else(Vec::new, |lines| {
+            let rank = EventRoom::rank(lines, replay.total);
+            indices.iter().enumerate().map(|(s, &i)| {
+                self.candidates[s][i].rewards.as_ref().unwrap().units(rank)
+            }).collect()
+        });
         if let Some(scores) = &mut self.partial {
-            scores.add(&replay, hit);
+            scores.add(&replay, hit, rewards);
         } else {
-            self.partial = Some(SampleScores::first(replay, hit));
+            self.partial = Some(SampleScores::first(replay, hit, rewards));
         }
         if sample_index + 1 < self.samples.len() {
             return Ok(false);
@@ -268,12 +284,30 @@ impl Search {
         None
     }
 
+    fn prunable_reward_prefix(&self, axis: usize, best: &Winner) -> Option<usize> {
+        // Across all room grades, including nonmonotonic payouts from native integer arithmetic.
+        let mut upper: i128 = self.reward_maxima.iter().sum();
+        let loses = |n| n * (self.samples.len() as i128) < best.scores.reward_sum(axis);
+        if loses(upper) {
+            return Some(0);
+        }
+        for (seat, &index) in self.cursor.iter().enumerate() {
+            let max = self.candidates[seat][index].rewards.as_ref().unwrap().max(axis);
+            upper += max - self.reward_maxima[seat];
+            if loses(upper) {
+                return Some(seat + 1);
+            }
+        }
+        None
+    }
+
     fn scan(&mut self, master: &Master) -> Result<(), String> {
         let n = self.candidates.len();
-        let cut = self
-            .bounds
-            .as_ref()
-            .and_then(|b| self.prunable_prefix(b, self.best.as_ref().unwrap()));
+        let best = self.best.as_ref().unwrap();
+        let cut = match self.objective.reward_axis() {
+            Some(axis) => self.prunable_reward_prefix(axis, best),
+            None => self.bounds.as_ref().and_then(|bounds| self.prunable_prefix(bounds, best)),
+        };
         let next = self.successor(cut.unwrap_or(n));
         if let Some(prefix_len) = cut {
             let mut block = if prefix_len == 0 {
@@ -361,6 +395,10 @@ impl Search {
             match self.objective {
                 Objective::MeanScore => json!(score_ceiling),
                 Objective::SsRate => json!(u8::from(score_ceiling >= self.ss.unwrap())),
+                Objective::EventPoints | Objective::EventBadges if !matches!(self.phase, Phase::Inventory) => {
+                    json!(self.reward_maxima.iter().sum::<i128>() as f64 / 10_000.0)
+                }
+                Objective::EventPoints | Objective::EventBadges => Value::Null,
             }
         };
         let teams = self.best.as_ref().map(|best| {
@@ -369,7 +407,11 @@ impl Search {
                 .enumerate()
                 .map(|(s, &i)| {
                     let c = &self.candidates[s][i];
-                    json!({"team":c.team, "power":c.power, "score":best.scores.first.scores[s]})
+                    let mut team = json!({"team":c.team, "power":c.power, "score":best.scores.first.scores[s]});
+                    if let Some(rewards) = &c.rewards {
+                        team["reward"] = rewards.summary(&best.scores.rewards[s], best.scores.count);
+                    }
+                    team
                 })
                 .collect::<Vec<_>>()
         });

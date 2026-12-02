@@ -78,6 +78,45 @@ impl SharedFloors {
         floor
     }
 }
+fn parse_skip_rank(input: &Value) -> Result<Option<i32>, String> {
+    input
+        .get("skipRank")
+        .map(|value| {
+            value
+                .as_i64()
+                .and_then(|rank| i32::try_from(rank).ok())
+                .filter(|rank| crate::event::PLAYER_SCORE_RANKS.contains(rank))
+                .ok_or_else(|| "invalid-skip-rank".into())
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+mod skip_record_tests {
+    use super::*;
+
+    #[test]
+    fn historical_skip_rank_accepts_c_through_ss_or_omission() {
+        assert_eq!(parse_skip_rank(&json!({})), Ok(None));
+        for rank in 3..=7 {
+            assert_eq!(parse_skip_rank(&json!({ "skipRank": rank })), Ok(Some(rank)));
+        }
+        for value in [json!(0), json!(1), json!(2), json!(8), json!(4294967299_i64), json!(3.5), Value::Null] {
+            assert_eq!(parse_skip_rank(&json!({ "skipRank": value })), Err("invalid-skip-rank".into()));
+        }
+    }
+}
+
+fn skip_record_song(songs: &Value) -> Result<(i32, i32), String> {
+    let Some([song]) = songs.as_array().map(Vec::as_slice) else {
+        return Err("skip-record-requires-one-chart".into());
+    };
+    let part = |name| song[name].as_i64().and_then(|value| i32::try_from(value).ok());
+    part("songId")
+        .zip(part("difficulty"))
+        .ok_or_else(|| "invalid-skip-record-chart".into())
+}
+
 pub(crate) const CHART_CACHE_LIMIT:usize=128;
 pub struct Engine {
     planner_base: Option<Master>,
@@ -106,6 +145,34 @@ pub struct Engine {
     pub(crate) worker_budget: Option<usize>,
 }
 impl Engine {
+    fn validate_skip_chart(&self, song: i32, difficulty: i32, event: &Value) -> Result<(), String> {
+        if !self.master.songs.get(&song).is_some_and(|song| {
+            song.difficulties.iter().any(|chart| chart.difficulty == difficulty)
+        }) {
+            return Err(format!("unknown-skip-record-chart:{song}:{difficulty}"));
+        }
+        if crate::event::RouteKind::Skip.uses_challenge_points(master::int(&event["consumption"]))
+            && !self.master.challenge_music.iter().any(|row| {
+                row.event_id == master::int(&event["eventId"]) && row.music_id == song
+            })
+        {
+            return Err("skip-record-not-an-event-challenge-chart".into());
+        }
+        Ok(())
+    }
+
+    fn validate_skip_goal(&self, goal: &Value) -> Result<Option<i32>, String> {
+        let Some(rank) = parse_skip_rank(goal)? else {
+            return Ok(None);
+        };
+        if goal["kind"] != "event" || goal["route"] != "skip" || !goal["gekiso"].is_null() {
+            return Err("skip-rank-requires-skip-event".into());
+        }
+        let (song, difficulty) = skip_record_song(&goal["songs"])?;
+        self.validate_skip_chart(song, difficulty, goal)?;
+        Ok(Some(rank))
+    }
+
     pub(crate) fn import_scores(&self, value: &Value) {
         if !self.trusted_scores {
             return;
@@ -323,10 +390,14 @@ impl Engine {
             .collect::<Result<Vec<_>, String>>()?;
         crate::progress::keys(&cards.members, &cards.snaps);
         let player = power::player_state(&self.master, &request["player"]);
+        let event = &request["event"];
+        let challenge_skip = event["route"] == "skip"
+            && event.get("skipRank").is_some()
+            && crate::event::RouteKind::Skip.uses_challenge_points(master::int(&event["consumption"]));
         let challenge_event = if request["gekiso"].is_object() {
             None
-        } else if request["event"]["route"] == "challenge" {
-            request["event"]["eventId"].as_i64()
+        } else if event["route"] == "challenge" || challenge_skip {
+            event["eventId"].as_i64()
         } else {
             request["challengeEventId"]
                 .as_i64()
@@ -365,6 +436,13 @@ impl Engine {
         difficulty: i32,
     ) -> Result<Value, String> {
         validate_gekiso_counts(&request["gekiso"])?;
+        let skip_rank = parse_skip_rank(&request["event"])?;
+        if skip_rank.is_some() {
+            if request["event"]["route"] != "skip" || !request["gekiso"].is_null() {
+                return Err("skip-rank-requires-skip-event".into());
+            }
+            self.validate_skip_chart(song_id, difficulty, &request["event"])?;
+        }
         let ResolvedTeam { cards, members, snaps, music, power, unsupported, slots } =
             self.resolve_team(request, team, song_id)?;
         let chart = self
@@ -511,7 +589,15 @@ impl Engine {
             };
             let point_bonus = bonus(0);
             let item_bonus = bonus(1);
-            if let Some(settlement) = &sampled_settlement {
+            if let Some(rank) = skip_rank {
+                json!({
+                    "points": route.points(point_bonus, rank),
+                    "items": route.items(item_bonus, rank),
+                    "challengePoints": route.cp(rank),
+                    "bonusPercent": point_bonus / 100.0,
+                    "itemBonusPercent": item_bonus / 100.0,
+                })
+            } else if let Some(settlement) = &sampled_settlement {
                 json!({"points":settlement["mean"],"items":settlement["otherMean"],"bonusPercent":point_bonus/100.0,"itemBonusPercent":item_bonus/100.0})
             } else {
                 let mut points = 0.0;
@@ -1856,13 +1942,14 @@ impl Engine {
         started: f64,
         now: &dyn Fn() -> f64,
     ) -> Result<Value, String> {
+        let skip_rank = self.validate_skip_goal(&request["goal"])?;
         if request["goal"]["ranking"] == "pt-only" && request["goal"]["gekiso"].is_null() {
             let issues = crate::pt::validate(&self.master, request)?;
             if !issues.is_empty() {
                 return Err(format!("pt-input:{}", issues.join(",")));
             }
         }
-        self.search_event_validated(request, started, now)
+        self.search_event_validated(request, started, now, skip_rank)
     }
 
     fn search_event_validated(
@@ -1870,6 +1957,7 @@ impl Engine {
         request: &Value,
         started: f64,
         now: &dyn Fn() -> f64,
+        skip_rank: Option<i32>,
     ) -> Result<Value, String> {
         use crate::{
             event::{ChallengePoints, EventObjective, Route, RouteKind, ScoreTie, SkipTie},
@@ -1889,7 +1977,13 @@ impl Engine {
             Some("skip") => RouteKind::Skip,
             _ => RouteKind::Live,
         };
-        let route = Route::for_goal(&self.master, goal, kind, master::int(&goal["consumption"]))?;
+        let consumption = master::int(&goal["consumption"]);
+        let mut route = Route::for_goal(&self.master, goal, kind, consumption)?;
+        if let Some(rank) = skip_rank {
+            route.skip_rank = rank;
+        }
+        let challenge_power = kind == RouteKind::Challenge
+            || (skip_rank.is_some() && kind.uses_challenge_points(consumption));
         let songs = if kind == RouteKind::Skip && master::rows(&goal["songs"]).is_empty() {
             vec![Value::Null]
         } else {
@@ -1946,7 +2040,7 @@ impl Engine {
                         .ok_or("missing-chart")?,
                 )?;
             }
-            let challenge = if kind == RouteKind::Challenge {
+            let challenge = if challenge_power {
                 Some(master::int(&goal["eventId"]))
             } else {
                 None
@@ -1961,14 +2055,14 @@ impl Engine {
                 )?)
             };
             let member_pct = |m: &power::Member| {
-                if kind == RouteKind::Challenge {
+                if challenge_power {
                     power::member_event_percent(&route.effects, m, 2)
                 } else {
                     0
                 }
             };
             let snap_pct = |s: &power::Snap| {
-                if kind == RouteKind::Challenge {
+                if challenge_power {
                     power::snap_event_percent(&route.effects, s, 2)
                 } else {
                     0
@@ -2087,7 +2181,7 @@ impl Engine {
                 );
                 event.certify_rank = request["certifyRewardRanks"] == true && !plan.score_tie();
                 Box::new(Ranked::new(Source::Ordinary(Box::new(event)), Context { plan: plan.clone(), source_anchor: plan.anchor(), route: route.clone(), chart, members: &cards.members,
-                    snaps: &cards.snaps, k, floor: f64::NEG_INFINITY, skip_rank: self.master.params.skip_rank, observations: 120 }))
+                    snaps: &cards.snaps, k, floor: f64::NEG_INFINITY, observations: 120 }))
             } else if cp_measure {
                 Box::new(ChallengePoints::new(
                     LiveObjective {
@@ -2660,6 +2754,7 @@ impl Engine {
     ) -> Result<Value, String> {
         let request = &input["request"];
         let goal = &request["goal"];
+        let skip_rank = self.validate_skip_goal(goal)?;
         let counts = &request["constraints"]["minMissionMembers"];
         if !counts.is_null() && !counts.as_array().is_some_and(|counts| counts.len() == 3
             && counts.iter().all(|value| value.as_f64().is_some_and(|count| count.is_finite()
@@ -2818,7 +2913,7 @@ impl Engine {
                 "score" => self.search_score(&single, started, now)?,
                 "event" => {
                     if single["goal"]["gekiso"].is_null() {
-                        self.search_event_validated(&single, started, now)?
+                        self.search_event_validated(&single, started, now, skip_rank)?
                     } else {
                         self.search_rewards_validated(&single, started, now)?
                     }
@@ -3028,7 +3123,7 @@ impl Engine {
             let k = master::number(&request["k"], 1.0).max(1.0) as usize;
             let mut objective = Ranked::new(Source::Gekiso(Box::new(objective)), Context {
                 plan, source_anchor, route, chart: Some(chart), members: &cards.members, snaps: &cards.snaps, k,
-                floor: f64::NEG_INFINITY, skip_rank: self.master.params.skip_rank,
+                floor: f64::NEG_INFINITY,
                 observations: 120 * master::int(&goal["gekiso"]["luckSamples"]).max(1) as usize,
             });
             let output = search::search_current(search::Input {
@@ -4235,6 +4330,9 @@ impl Engine {
         }
         if self.planner_scope(input).is_some() { return self.with_planner(input,Self::evaluate_all); }
         let request = &input["request"];
+        if request["event"].get("skipRank").is_some() {
+            skip_record_song(&request["songs"])?;
+        }
         let mut out = Vec::new();
         for song in master::rows(&request["songs"]) {
             self.load_source(input, song)?;

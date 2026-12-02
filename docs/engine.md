@@ -43,7 +43,9 @@ Rewards settle with the client's integer rules before outcomes are compared:
 - PT follows `CalculateEventPoint`: signed Int32 arithmetic on `10000 + bonus`, rank points and the event-point multiplier, divided by 10000 toward zero.
 - Item rewards follow `ApplyEventBonus`: Int64 products of Int32 inputs, divided toward zero and capped at Int32 maximum per row, before the row's selection probability applies.
 
-`rewardPlan.criterion` is `mean` (settle each outcome, then average) or `max` (the greatest reward tuple over all observed outcomes and 120 skill orders). Rewards not listed in the plan do not take part in comparison.
+An event search with `route: "skip"` accepts `skipRank` (C through SS, ranks 3–7) for exactly one song and difficulty. The supplied historical rank sets the payout for every candidate, including its CP, and a challenge skip requires a song from that event. A search that omits `skipRank` uses the release's configured skip grade. For fixed-team settlement, supply the same rank as `request.event.skipRank` with one chart. Fixed-team evaluations that omit the rank calculate PT and item rewards from the simulated scores. Explicit `rewardPlan.minimumRank` and `rewardPlan.restart.rank` targets also accept ranks 3–7. Automatic settlement uses the release's score thresholds and payout rows.
+
+`rewardPlan.criterion` is `mean` (settle each outcome, then average), `max` or `min` (the greatest or least reward tuple), or `restart` (keep outcomes reaching the target). Automatic restart selects the highest grade from C through SS whose chance meets the configured minimum across all outcomes. It has no eligible target if even C falls short. Rewards not listed in the plan do not take part in comparison.
 
 `rewardPlan.tieBreak: "score"` compares average score and then total power after every configured reward level; `"power"` compares only power. These additional `rewardRanking` entries are exact fractions. Shared-song searches use their equal-weight means across charts. Omitting `tieBreak` retains reward-only ranking.
 

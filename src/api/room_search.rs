@@ -1,7 +1,9 @@
 //! Owned formations for single-chart cooperative Gekiso rooms.
 mod inventory_cursor;
+mod reward;
 pub(crate) mod solver;
 pub(super) use inventory_cursor::{Cursor, Visit};
+pub(super) use reward::EventRoom;
 use crate::{
     full::conditions::Performer,
     gekiso::{room, Chart},
@@ -16,6 +18,7 @@ pub struct Candidate {
     pub team: Value,
     pub deck: Vec<Performer>,
     pub power: i32,
+    rewards: Option<reward::Payouts>,
 }
 
 impl Candidate {
@@ -35,6 +38,7 @@ struct Inventory {
     unbound_snaps: Vec<i32>,
     player: Player,
     music: Music,
+    reward_route: Option<crate::event::Route>,
 }
 
 impl Inventory {
@@ -68,7 +72,11 @@ impl Inventory {
             "members": members.iter().map(|m| &m.key).collect::<Vec<_>>(),
             "snaps": snaps.iter().map(|s| s.as_ref().map(|s| &s.key)).collect::<Vec<_>>(),
         });
+        let rewards = self.reward_route.as_ref().map(|route| {
+            reward::Payouts::new(route, &members, &snaps)
+        });
         Ok(Candidate {
+            rewards,
             team,
             deck,
             power: i32::try_from(power.total).map_err(|_| "room-team-power-overflow")?,
@@ -129,6 +137,7 @@ fn inventory(master: &Master, song_id: i32, seat: &Value) -> Result<Inventory, S
         unbound_snaps,
         player: power::player_state(master, &seat["player"]),
         music: power::music_view(master, song_id, None)?,
+        reward_route: None,
     })
 }
 
@@ -154,7 +163,18 @@ pub(super) fn fixed_candidate(
     request: &Value,
     team: &Value,
 ) -> Result<Candidate, String> {
-    let inventory = inventory(master, song_id, request)?;
+    event_candidate(master, song_id, request, team, None)
+}
+
+pub(super) fn event_candidate(
+    master: &Master,
+    song_id: i32,
+    request: &Value,
+    team: &Value,
+    reward_route: Option<crate::event::Route>,
+) -> Result<Candidate, String> {
+    let mut inventory = inventory(master, song_id, request)?;
+    inventory.reward_route = reward_route;
     let cards = &inventory.cards;
     if !["members", "snaps"]
         .iter()

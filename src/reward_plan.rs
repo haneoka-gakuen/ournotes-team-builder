@@ -1,7 +1,7 @@
 //! Explicit reward sums, ordered reward levels and optional score/power ties.
 use crate::{
     chart::Chart,
-    event::{BonusEnvelope, EventObjective, Route, RouteKind},
+    event::{BonusEnvelope, EventObjective, Route, RouteKind, PLAYER_SCORE_RANKS},
     power::{self, Member, Snap},
     rewards::RewardObjective,
     search::{self, Cutoff, Evaluation, Exact, Hit, JointTarget, Objective, Team, Totals},
@@ -81,7 +81,7 @@ impl Restart {
         let mut sorted = rows.to_vec();
         sorted.sort_by(|a, b| b.0.cmp(&a.0));
         let mut reached = 0u64;
-        for (rank, count) in sorted {
+        for (rank, count) in sorted.into_iter().filter(|(rank, _)| PLAYER_SCORE_RANKS.contains(rank)) {
             reached += count;
             if reached * 100 >= total * self.chance as u64 { return Some(rank); }
         }
@@ -117,10 +117,10 @@ impl Plan {
     pub(crate) fn tail_len(&self) -> usize { usize::from(self.power_tie()) + usize::from(self.score_tie()) }
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         let plan: Self = serde_json::from_value(value.clone()).map_err(|_| "reward-plan-format")?;
-        if plan.minimum_rank.is_some_and(|rank| !(2..=7).contains(&rank)) { return Err("reward-plan-rank".into()); }
+        if plan.minimum_rank.is_some_and(|rank| !PLAYER_SCORE_RANKS.contains(&rank)) { return Err("reward-plan-rank".into()); }
         if (plan.criterion == Aggregation::Restart) != plan.restart.is_some()
             || plan.restart.is_some_and(|restart| {
-                restart.rank.is_some_and(|rank| !(2..=7).contains(&rank)) || !(1..=100).contains(&restart.chance)
+                restart.rank.is_some_and(|rank| !PLAYER_SCORE_RANKS.contains(&rank)) || !(1..=100).contains(&restart.chance)
             })
         {
             return Err("reward-plan-restart".into());
@@ -349,7 +349,6 @@ pub(crate) struct Context<'a> {
     pub snaps: &'a [Snap],
     pub k: usize,
     pub floor: f64,
-    pub skip_rank: i32,
     pub observations: usize,
 }
 type BonusCache = rustc_hash::FxHashMap<(u64, i32), f64>;
@@ -422,7 +421,7 @@ impl<'a> Ranked<'a> {
             )
         });
         let global_rank = if context.route.kind == RouteKind::Skip {
-            context.skip_rank
+            context.route.skip_rank
         } else if let Source::Ordinary(value) = &source {
             context
                 .chart
@@ -594,7 +593,7 @@ impl<'a> Ranked<'a> {
     }
     fn rank_cap(&self, score: f64) -> i32 {
         if self.context.route.kind == RouteKind::Skip {
-            return self.context.skip_rank;
+            return self.context.route.skip_rank;
         }
         let gekiso = matches!(self.source, Source::Gekiso(_));
         self.context
@@ -802,7 +801,7 @@ impl<'a> Ranked<'a> {
         let rewards = if self.context.route.kind == RouteKind::Skip {
             self.context
                 .route
-                .reward_units(bonuses[0], bonuses[1], self.context.skip_rank)
+                .reward_units(bonuses[0], bonuses[1], self.context.route.skip_rank)
                 .map(|value| Fraction::new(value, 10_000))
         } else if let Some(rows) = ranks.filter(|rows| rows.iter().any(|&(_, count)| count > 0)) {
             let restart = self.context.plan.restart.map(|restart| restart.rank(&rows));
@@ -1576,7 +1575,30 @@ pub(crate) fn decorate(value: &mut Value, detail: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::Restart;
+    use super::{Plan, Restart};
+    use serde_json::json;
+
+    #[test]
+    fn player_selected_reward_ranks_accept_c_through_ss() {
+        let plan = json!({ "unit": 1, "levels": [[{ "metric": "points", "weight": 1 }]] });
+        let mut minimum = plan.clone();
+        let mut restart = plan;
+        restart["criterion"] = json!("restart");
+        restart["restart"] = json!({});
+        assert!(Plan::parse(&minimum).is_ok());
+        assert!(Plan::parse(&restart).is_ok());
+        for rank in 0..=8 {
+            minimum["minimumRank"] = json!(rank);
+            restart["restart"]["rank"] = json!(rank);
+            if (3..=7).contains(&rank) {
+                assert!(Plan::parse(&minimum).is_ok());
+                assert!(Plan::parse(&restart).is_ok());
+            } else {
+                assert_eq!(Plan::parse(&minimum).unwrap_err(), "reward-plan-rank");
+                assert_eq!(Plan::parse(&restart).unwrap_err(), "reward-plan-restart");
+            }
+        }
+    }
 
     #[test]
     fn automatic_restart_keeps_the_highest_rank_reached_often_enough() {
@@ -1587,5 +1609,9 @@ mod tests {
         assert_eq!(Restart { rank: None, chance: 100 }.rank(&rows), Some(5));
         assert_eq!(Restart { rank: Some(7), chance: 25 }.rank(&rows), Some(7));
         assert_eq!(Restart { rank: Some(7), chance: 25 }.rank(&[(6, 120)]), None);
+        assert_eq!(Restart { rank: None, chance: 1 }.rank(&[(2, 120)]), None);
+        let mixed = [(3, 30), (2, 90)];
+        assert_eq!(Restart { rank: None, chance: 25 }.rank(&mixed), Some(3));
+        assert_eq!(Restart { rank: None, chance: 26 }.rank(&mixed), None);
     }
 }

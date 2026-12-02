@@ -1,7 +1,6 @@
 mod sampling;
 use super::{
     room_search::{
-        fixed_candidate,
         solver::{Draw, Objective, Search},
         Cursor, Visit,
     },
@@ -170,7 +169,7 @@ impl Engine {
                         | "charts"
                         | "sampling"
                         | "includeSamples"
-                        | "objective"
+                        | "objective" | "event"
                 )
             })
         }) {
@@ -208,8 +207,23 @@ impl Engine {
         let objective = match objective_name {
             "meanScore" => Objective::MeanScore,
             "ssRate" => Objective::SsRate,
-            _ => return Err("objective must be meanScore or ssRate".into()),
+            "eventPoints" => Objective::EventPoints,
+            "eventBadges" => Objective::EventBadges,
+            _ => return Err("unsupported room objective".into()),
         };
+        let event: Option<super::room_search::EventRoom> = input.get("event")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose().map_err(|e| format!("room event: {e}"))?;
+        if event.is_some() != objective.reward_axis().is_some() {
+            return Err("room event and reward objective must be specified together".into());
+        }
+        if let Some(event) = event {
+            let route = event.route(&self.master, &Value::Null)?;
+            if (objective == Objective::EventPoints && route.points.is_empty())
+                || (objective == Objective::EventBadges && route.rewards.is_empty()) {
+                return Err("selected event has no rewards for this objective".into());
+            }
+        }
         let orders = seat_values::<usize>(input, players, "orderIndices", "orderIndex")?;
         let seeds = seat_values::<i32>(input, players, "seeds", "seed")?;
         let mut conditions = Vec::with_capacity(players.len());
@@ -229,7 +243,7 @@ impl Engine {
                         | "allowedDifficulties"
                         | "difficulty"
                         | "accuracyProfiles"
-                        | "accuracy"
+                        | "accuracy" | "boost"
                 )
             }) {
                 return Err(format!("unsupported room seat {} field: {field}", i + 1));
@@ -325,13 +339,21 @@ impl Engine {
             "seeds":samples[0].iter().map(|d| d.seed).collect::<Vec<_>>(),
             "sampling":sampling, "objective":objective_name,
         });
-        let mut search = Search::new(charts, samples, objective, ss.as_ref().ok().copied())?;
+        let grades = event.map(|_| super::room_search::EventRoom::grade_lines(
+            &self.master, &cached.song, players.len()
+        )).transpose()?;
+        let mut search = Search::new(charts, samples, objective, ss.as_ref().ok().copied(), grades)?;
         let mut inventories = Vec::new();
         let mut discovered = Vec::new();
         for (i, player) in players.iter().enumerate() {
+            let route = event.map(|event| event.route(&self.master, player)).transpose()
+                .map_err(|e| format!("seat {}: {e}", i + 1))?;
+            if event.is_none() && player.get("boost").is_some() {
+                return Err("seat LIVE BOOST requires a room event".into());
+            }
             let cursor = match player.get("lockedTeam").filter(|v| !v.is_null()) {
                 Some(team) => {
-                    let c = fixed_candidate(&self.master, key.song_id, player, team)
+                    let c = super::room_search::event_candidate(&self.master, key.song_id, player, team, route)
                         .map_err(|e| format!("seat {}: {e}", i + 1))?;
                     search.push_candidate(i, c);
                     None
@@ -339,6 +361,7 @@ impl Engine {
                 None => Some(
                     Cursor::new(&self.master, key.song_id, player)
                         .map_err(|e| format!("seat {}: {e}", i + 1))?
+                        .with_reward_route(route)
                         .seed_large_box(&self.master),
                 ),
             };
