@@ -1520,6 +1520,16 @@ impl<'k, 'a> Combined<'k, 'a> {
                         } else { bounds.iter().enumerate().filter(|(i, _)| *i != index)
                             .fold(0.0_f64, |sum, (_, value)| (sum + value).next_up()) };
                         let target = if limit.is_finite() { (limit * count - others).max(0.0) } else { 0.0 };
+                        // For sampled LUCK a chart may return no ceiling if it alone must close
+                        // the entire gap. Request a proportional improvement from each chart.
+                        // Only the combined certified ceilings below can exclude the assignment.
+                        let target = if song.adapter.kernel.chart.luck && !song.adapter.kernel.seeds.is_empty()
+                            && limit > 0.0 && limit.is_finite() && sum.is_finite() && sum > 0.0
+                        {
+                            target.max(previous * ((limit / sum) * count))
+                        } else {
+                            target
+                        };
                         let t = totals[index];
                         let adapter = &mut song.adapter;
                         let reuses_direct_bound = expensive && from > 0
