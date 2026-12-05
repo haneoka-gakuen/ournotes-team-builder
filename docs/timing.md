@@ -2,6 +2,8 @@
 
 ## Request options
 
+For a fixed Free LIVE formation, `evaluateAll` accepts a positive 32-bit integer `request.opponentPower`. Its separate `opponent` result uses this displayed power for each note, with the formation’s skills and the specified play. It returns the nominal `min` and `max`, the timing optimum `timingMax` and `orderCount`. The regular formation result retains its calculated power. Unsupported skills omit the comparison. Challenge, event and GEKISO evaluations reject this option.
+
 Score requests can set `goal.play.cumulativeTiming` to `"best"` or `"worst"` with `criterion: "max"`; evaluation reads `request.play.cumulativeTiming`. Each of the 120 skill orders gets its own timing optimum and the best order sets the team's score. Without the option, scoring is nominal.
 
 `play.frameRate` is 30, 60, 90 or 120 (default 60). The release document supplies `liveTools.judgementAreaOffsets`. AP numeric dominance requires identical cumulative and conversion programs, pointwise ordinary-skill dominance and a power difference covering the full floating-point error budget. Selected optima pass whole-frame input replay. Timing bounds cover the earliest possible counter climb and latest possible expiry over every origin.

@@ -426,7 +426,7 @@ impl Engine {
                 skills::resolve(&self.master, member, snap.as_ref(), &mut unsupported)
             })
             .collect();
-        Ok(ResolvedTeam { cards, members, snaps, music, power, unsupported, slots })
+        Ok(ResolvedTeam { cards, members, snaps, music, power, unsupported, slots, challenge_event })
     }
     pub fn evaluate(
         &self,
@@ -443,7 +443,7 @@ impl Engine {
             }
             self.validate_skip_chart(song_id, difficulty, &request["event"])?;
         }
-        let ResolvedTeam { cards, members, snaps, music, power, unsupported, slots } =
+        let ResolvedTeam { cards, members, snaps, music, power, unsupported, slots, challenge_event } =
             self.resolve_team(request, team, song_id)?;
         let chart = self
             .charts
@@ -472,6 +472,14 @@ impl Engine {
                 master::int(&input["consumption"]),
             )?)
         };
+        let opponent_power = request.get("opponentPower").map(|value| {
+            if is_gekiso || event_route.is_some() || challenge_event.is_some() {
+                return Err("opponent-power-requires-free-live");
+            }
+            value.as_i64().and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
+                .ok_or("invalid-opponent-power")
+        }).transpose()?;
+        let mut opponent = None;
         let mut sampled_settlement = None;
         let mut range_scores = None;
         let mut section_summary=None;
@@ -558,6 +566,19 @@ impl Engine {
                 100.0,
             );
             input.clock = live::FrameClock::for_play(play);
+            if let Some(displayed) = opponent_power.filter(|_| unsupported.is_empty()) {
+                input.power = displayed;
+                let nominal = live::score(&input)?;
+                let upper = if input.slots.iter().any(|slot| !slot.cumulative.is_empty()) {
+                    live::PhaseTiming::new(&self.master, chart, input.judgements.as_deref(), input.clock)?
+                        .scores(&input, true)?.max
+                } else {
+                    nominal.max
+                };
+                opponent = Some(json!({"power": displayed, "min": nominal.min, "max": nominal.max,
+                    "timingMax": upper, "orderCount": nominal.scores.len()}));
+                input.power = power.total as i32;
+            }
             match chart::timing_mode(play) {
                 Some(best) if input.slots.iter().any(|slot| !slot.cumulative.is_empty()) => live::PhaseTiming::new(&self.master, chart, input.judgements.as_deref(), input.clock)?.scores(&input, best)?,
                 _ => live::score(&input)?,
@@ -617,6 +638,9 @@ impl Engine {
             Value::Null
         };
         let mut result = json!({"song":{"songId":song_id,"difficulty":difficulty},"power":power.total,"slotPowers":power.slots,"leaderPercents":power.leader_percents,"unknownCards":cards.unknown,"unsupported":unsupported,"skipScore":chart::skip_score(&self.master,chart,power.total as i32),"event":event,"score":{"mean":scores.mean,"min":scores.min,"max":scores.max,"median":(sorted[59]+sorted[60])/2.0,"worstOrder":keys_of(scores.min_order),"bestOrder":keys_of(scores.max_order),"orders":scores.scores.iter().map(|v|crate::num::round(*v)).collect::<Vec<_>>(),"ranks":sampled_settlement.as_ref().map_or_else(||json!(ranks),|value|value["ranks"].clone())}});
+        if let Some(summary) = opponent {
+            result["opponent"] = summary;
+        }
         if let Some(ranges) = range_scores {
             result["score"]["rangeScores"] = ranges;
         }
@@ -641,6 +665,7 @@ impl Engine {
 }
 
 struct ResolvedTeam {
+    challenge_event: Option<i32>,
     cards: power::BoxCards,
     members: Vec<power::Member>,
     snaps: Vec<Option<power::Snap>>,
