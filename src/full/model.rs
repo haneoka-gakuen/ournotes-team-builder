@@ -1022,12 +1022,18 @@ impl<'a> Model<'a> {
         for index in self.conditions_with_state() {
             next = self.condition[index].updater.next_score_frame(time, next);
         }
+        for observer in &self.rush_observers {
+            next = observer.next_score_frame(time, next);
+        }
         next
     }
     pub(crate) fn sparse_inputs(&self) -> bool {
         let recorded = self.record.is_some();
         !self.record_trace && self.just_window.is_none()
-            && self.rush_observers.is_empty() && self.combo_observer.is_none()
+            && self.combo_observer.is_none()
+            && (self.rush_observers.is_empty() || (self.score.score.calculator.factors_only
+                && self.score.score.replay.is_some()
+                && self.rush_observers.iter().all(|observer| observer.inputs_only(recorded))))
             && self.live.iter().flat_map(|skill| &skill.effects).all(|effect| {
                 [&effect.condition, &effect.release].into_iter().flatten().all(|checker| checker.inputs_only(recorded))
                     && !matches!(effect.cumulative, Some(Cumulative::Elapsed { .. }))
@@ -1042,6 +1048,7 @@ impl<'a> Model<'a> {
                     [gekisou::WAIT, gekisou::STANDBY, gekisou::PLAYING, gekisou::FINISH].contains(&state.state)
                         && state.luck.lots == 0))
             && self.conditions_with_state().all(|index| self.condition[index].updater.frame_settled())
+            && self.rush_observers.iter().all(ConditionUpdater::frame_settled)
     }
     pub(crate) fn idle_frame(&mut self, time: i32) -> Result<(), String> {
         self.frame_time = time;

@@ -694,84 +694,8 @@ pub fn context_fixed(
         }
         return Ok(context);
     }
-    let n = chart.notes.len();
     if chart.luck && seeds.len() > 1 {
-        let reduced: Vec<_> = deck.iter().map(Performer::gekiso_only).collect();
-        let jobs: Vec<_> = seeds
-            .chunks(seeds.len().div_ceil(crate::parallel::preparation_workers()))
-            .collect();
-        let draws: Vec<_> = crate::parallel::map(&jobs, |batch| {
-            let mut initial = Model::with_prepared_notes(
-                master,
-                &reduced,
-                chart.prepared_notes(),
-                &chart.full.events,
-                chart.params(),
-                Some(&chart.setup),
-                (seeds[0], false, None),
-            )?;
-            chart.fixed_life(&mut initial);
-            let whole = uses_full_replay(master, chart, seeds);
-            let (start, end) = if whole { (0, chart.play.frames.len()) } else { chart.span };
-            let mut from = start;
-            if let Some(frame) = chart.lottery_prefix_frame().map(|frame| frame.min(end)).filter(|&frame| frame > start) {
-                let mut prefix = initial.clone();
-                prefix.score.score.calculator.factors_only = true;
-                prefix.live_life = whole.then(Vec::new);
-                advance_context(&mut prefix, chart, start, frame)?;
-                if prefix.random.draws == 0 {
-                    initial = prefix;
-                    from = frame;
-                }
-            }
-
-            batch
-                .iter()
-                .map(|&seed| {
-                    context_fixed_observed(
-                        master,
-                        chart,
-                        deck,
-                        &[seed],
-                        false,
-                        false,
-                        Some((&initial, from)),
-                    )
-                    .map(|(context, _)| Arc::new(context))
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?
-        .into_iter()
-        .flatten()
-        .collect();
-        let last = draws.last().unwrap();
-        let average = |select: fn(&Context) -> &[f64]| {
-            (0..n)
-                .map(|i| draws.iter().map(|draw| select(draw)[i]).sum::<f64>() / draws.len() as f64)
-                .collect()
-        };
-        return Ok(Context {
-            life: None,
-            live_life: None,
-            judgement: last.judgement.clone(),
-            gk: last.gk.clone(),
-            up: average(|draw| &draw.up),
-            luck: average(|draw| &draw.luck),
-            factor_commands: draws
-                .iter()
-                .map(|draw| draw.factor_commands)
-                .max()
-                .unwrap_or(0),
-            factor_peak: draws
-                .iter()
-                .map(|draw| draw.factor_peak)
-                .fold(0.0, f64::max),
-            rush_changes: draws.iter().map(|draw| draw.rush_changes).sum(),
-            rush_trace: None,
-            seeds: draws.len(),
-            draws,
-            nominal: None,
-        });
+        return sampled_context(master, chart, deck, seeds, false);
     }
     context_fixed_observed(master, chart, deck, seeds, false, false, None)
         .map(|(context, _)| context)
@@ -794,13 +718,71 @@ pub(crate) fn context_fixed_luck_trace(
         return context_fixed_observed(master, chart, deck, seeds, false, true, None)
             .map(|(context, _)| context);
     }
-    let draws = crate::parallel::map(seeds, |&seed| {
-        context_fixed_observed(master, chart, deck, &[seed], false, true, None)
-            .map(|(context, _)| Arc::new(context))
-    })?;
+    sampled_context(master, chart, deck, seeds, true)
+}
+
+fn sampled_context(
+    master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32], trace_rush: bool,
+) -> Result<Context, String> {
+    let n = chart.notes.len();
+    let reduced: Vec<_> = deck.iter().map(Performer::gekiso_only).collect();
+    let jobs: Vec<_> = seeds
+        .chunks(seeds.len().div_ceil(crate::parallel::preparation_workers()))
+        .collect();
+    let draws: Vec<_> = crate::parallel::map(&jobs, |batch| {
+        let mut initial = Model::with_prepared_notes(
+            master,
+            &reduced,
+            chart.prepared_notes(),
+            &chart.full.events,
+            chart.params(),
+            Some(&chart.setup),
+            (seeds[0], false, None),
+        )?;
+        if trace_rush {
+            initial.observe_luck_rush_support()?;
+            initial.score.score.replay = Some(Vec::new());
+        }
+        chart.fixed_life(&mut initial);
+        if chart.setup.missions.iter().all(|&mission| mission == 2) {
+            initial.prepare_lottery_record();
+        }
+        let whole = uses_full_replay(master, chart, seeds);
+        let (start, end) = if whole { (0, chart.play.frames.len()) } else { chart.span };
+        let mut from = start;
+        if let Some(frame) = chart.lottery_prefix_frame().map(|frame| frame.min(end)).filter(|&frame| frame > start) {
+            let mut prefix = initial.clone();
+            prefix.score.score.calculator.factors_only = true;
+            prefix.live_life = whole.then(Vec::new);
+            advance_context(&mut prefix, chart, start, frame)?;
+            if prefix.random.draws == 0 {
+                initial = prefix;
+                from = frame;
+            }
+        }
+
+        batch
+            .iter()
+            .map(|&seed| {
+                context_fixed_observed(
+                    master,
+                    chart,
+                    deck,
+                    &[seed],
+                    false,
+                    trace_rush,
+                    Some((&initial, from)),
+                )
+                .map(|(context, _)| Arc::new(context))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
     let last = draws.last().unwrap();
     let average = |select: fn(&Context) -> &[f64]| {
-        (0..chart.notes.len())
+        (0..n)
             .map(|i| draws.iter().map(|draw| select(draw)[i]).sum::<f64>() / draws.len() as f64)
             .collect()
     };
@@ -1255,6 +1237,9 @@ fn context_fixed_observed<'a>(
             model.score.score.replay = Some(Vec::new());
         }
         chart.fixed_life(&mut model);
+        if chart.setup.missions.iter().all(|&mission| mission == 2) {
+            model.prepare_lottery_record();
+        }
         Ok(model)
     };
     let initial = if template.is_none() && runs.len() > 1 {
