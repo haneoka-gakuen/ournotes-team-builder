@@ -3509,7 +3509,7 @@ impl<'a> Kernel<'a> {
         }
         Ok(Some((context, weights)))
     }
-    fn seeded_context_key(&mut self, deck: &[Performer], trace: bool) -> Vec<Performer> {
+    fn seeded_context_key(&mut self, deck: &[Performer]) -> Vec<Performer> {
         let mut key: Vec<_> = deck.iter().map(Performer::gekiso_only).collect();
         for actor in &mut key {
             // Match Model's registration guard without hiding unknown-ID errors.
@@ -3523,62 +3523,84 @@ impl<'a> Kernel<'a> {
                     })
             });
         }
-        if trace {
-            for actor in &mut key {
-                if let Some((id, _)) = actor.gekisou_skill {
-                    if let Some(skill) = self.master.gekiso_skills.get(&id) {
-                        let mission = actor
-                            .mission_only
-                            .filter(|&mission| mission != 0)
-                            .unwrap_or(skill.mission_type);
-                        if (1..=3).contains(&mission)
-                            && !self.chart.setup.missions.contains(&mission)
-                        {
-                            actor.gekisou_skill = None;
-                            actor.mission_only = Some(mission);
-                        }
+        if self.chart.setup.missions.iter().any(|&mission| mission != 2) {
+            return key;
+        }
+        for actor in &mut key {
+            if let Some((id, _)) = actor.gekisou_skill {
+                if let Some(skill) = self.master.gekiso_skills.get(&id) {
+                    let mission = actor
+                        .mission_only
+                        .filter(|&mission| mission != 0)
+                        .unwrap_or(skill.mission_type);
+                    if (1..=3).contains(&mission)
+                        && !self.chart.setup.missions.contains(&mission)
+                    {
+                        // The model registers supports for any occupied mission slot.
+                        // An inactive main skill has no rows or random draws of its own.
+                        actor.gekisou_skill = None;
+                        actor.mission_only = (!actor.gekisou_support_skills.is_empty()).then_some(mission);
                     }
                 }
             }
-            let skills = key
-                .iter()
-                .flat_map(|actor| {
-                    actor
-                        .gekisou_skill
-                        .map(|(id, _)| (false, id))
-                        .into_iter()
-                        .chain(
-                            actor
-                                .gekisou_support_skills
-                                .iter()
-                                .map(|&(id, _)| (true, id)),
-                        )
-                })
-                .collect();
-            let fields = self.fields_for(skills).0;
-            for actor in &mut key {
-                if !fields.contains(&"bandId") {
-                    actor.band_id = 0;
-                }
-                if !fields.contains(&"cardType") {
-                    actor.card_type = 0;
-                }
-                if !fields.contains(&"characterId") {
-                    actor.character_id = 0;
-                }
-                if !fields.contains(&"tagIds") {
-                    actor.tag_ids.clear();
-                }
-                if !fields.contains(&"liveSkillCategories") {
-                    actor.live_skill_categories.clear();
-                }
-                if !fields.contains(&"gekisouSkillCategories") {
-                    actor.gekisou_skill_categories.clear();
-                }
-                if !fields.contains(&"gekisouMissionType") {
-                    actor.gekisou_mission_type = 0;
-                }
+        }
+        let skills = key
+            .iter()
+            .flat_map(|actor| {
+                actor
+                    .gekisou_skill
+                    .map(|(id, _)| (false, id))
+                    .into_iter()
+                    .chain(
+                        actor
+                            .gekisou_support_skills
+                            .iter()
+                            .map(|&(id, _)| (true, id)),
+                    )
+            })
+            .collect();
+        let fields = self.fields_for(skills).0;
+        for actor in &mut key {
+            if !fields.contains(&"bandId") {
+                actor.band_id = 0;
             }
+            if !fields.contains(&"cardType") {
+                actor.card_type = 0;
+            }
+            if !fields.contains(&"characterId") {
+                actor.character_id = 0;
+            }
+            if !fields.contains(&"tagIds") {
+                actor.tag_ids.clear();
+            }
+            if !fields.contains(&"liveSkillCategories") {
+                actor.live_skill_categories.clear();
+            }
+            if !fields.contains(&"gekisouSkillCategories") {
+                actor.gekisou_skill_categories.clear();
+            }
+            if !fields.contains(&"gekisouMissionType") {
+                actor.gekisou_mission_type = 0;
+            }
+        }
+        // Gauge-speed and lottery-point skills read only the active range or
+        // lottery outcome here. Moving past an empty slot preserves their
+        // registration order, including same-frame additions and removals.
+        let position_independent = key.iter().all(|actor| {
+            actor.gekisou_support_skills.is_empty() && actor.gekisou_skill.is_none_or(|(id, level)| {
+                self.master.gekiso_skills.get(&id).is_some_and(|skill| {
+                    skill.effects.iter().filter(|row| row.level == level).all(|row| {
+                        matches!(row.kind, 11001 | 11002) && row.cumulative_id == 0
+                            && [row.trigger_group, row.condition_group, row.reset_group, row.release_group]
+                                .into_iter().all(|group| group == 0 || self.master.condition_sets.get(&group)
+                                    .is_some_and(|sets| sets.iter().flatten().all(|id| self.master.conditions.get(id)
+                                        .is_some_and(|condition| matches!(condition.kind, 7000 | 7020)))))
+                    })
+                })
+            })
+        });
+        if position_independent {
+            key.retain(|actor| actor.gekisou_skill.is_some());
         }
         key
     }
@@ -3587,7 +3609,7 @@ impl<'a> Kernel<'a> {
         deck: &[Performer],
         trace: bool,
     ) -> Result<Arc<Context>, String> {
-        let key = self.seeded_context_key(deck, trace);
+        let key = self.seeded_context_key(deck);
         if let Some((context, _)) = self.seeded_contexts.get(&key) {
             let recorded = if context.draws.is_empty() {
                 context.rush_trace.is_some()
@@ -5140,7 +5162,7 @@ impl Kernel<'_> {
         if plan.rows.iter().any(|&(_, mill)| mill < 0) {
             return Ok(None);
         }
-        let key = self.seeded_context_key(&plan.deck, true);
+        let key = self.seeded_context_key(&plan.deck);
         let (weights, changes) = if let Some(projection) = self.rush_projections.get(&key) {
             (Arc::clone(&projection.weights), projection.changes)
         } else {
