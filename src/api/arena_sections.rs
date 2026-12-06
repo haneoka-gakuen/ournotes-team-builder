@@ -623,7 +623,7 @@ impl Engine {
                 crate::just_window::Policy::read(&input["request"]["goal"])?;
             let mut window_traces = cache.traces.clone();
             for (index, chart) in charts.iter().enumerate().skip(references.len()) {
-                if now() >= deadline {
+                if now() >= deadline || generation != crate::cancellation_generation() {
                     return Ok(pending_reference(baseline, now() - started));
                 }
                 let trace = minimum_window
@@ -653,38 +653,46 @@ impl Engine {
                     .zip(&resolved.snaps)
                     .map(|(m, s)| Performer::from_member(&scoped.master, m, s.as_ref()))
                     .collect();
-                let Some(rows) = gekiso::sections::replay_until(
-                    &scoped.master,
-                    chart,
-                    &deck,
-                    &seeds,
-                    gekiso::sections::ReplayOptions {
-                        power: resolved.power.total as i32,
-                        opponents: opponents.as_ref(),
-                        window: trace.as_ref(),
-                        deadline: replay_deadline,
-                    },
-                    &mut cache.reference_samples,
-                )? else {
-                    return Ok(pending_reference(baseline, now() - started));
+                let power = resolved.power.total as i32;
+                let sampled = if shared && deadline.is_infinite() && replay_deadline.is_infinite()
+                    && !versus && trace.is_none() && cache.reference_samples.is_empty()
+                {
+                    match Summary::sampled_reference(&scoped.master, chart, &deck, &seeds, power) {
+                        Err(error) if error == "cancelled" => {
+                            return Ok(pending_reference(baseline, now() - started));
+                        }
+                        result => result?,
+                    }
+                } else {
+                    None
                 };
-                references.push(Summary::of(
-                    &rows,
-                    versus,
-                    gekiso::replay_random(&scoped.master, chart, &deck),
-                ));
-                let scores: Vec<_> = (0..120)
-                    .map(|order| {
-                        rows.iter()
-                            .skip(order)
-                            .step_by(120)
-                            .map(|row| row.total_score)
-                            .sum::<f64>()
+                let (summary, scores) = if let Some(replayed) = sampled {
+                    replayed
+                } else {
+                    let Some(rows) = gekiso::sections::replay_until(
+                        &scoped.master, chart, &deck, &seeds,
+                        gekiso::sections::ReplayOptions {
+                            power,
+                            opponents: opponents.as_ref(),
+                            window: trace.as_ref(),
+                            deadline: replay_deadline,
+                        },
+                        &mut cache.reference_samples,
+                    )? else {
+                        return Ok(pending_reference(baseline, now() - started));
+                    };
+                    let scores = (0..120).map(|order| {
+                        rows.iter().skip(order).step_by(120).map(|row| row.total_score).sum::<f64>()
                             / (rows.len() / 120) as f64
-                    })
-                    .collect();
-                reference_parts.push(json!({"power":resolved.power.total,"slotPowers":resolved.power.slots,"detail":{"scores":live::summarize(resolved.power.total as i32,scores),"sectionPerformance":references.last().unwrap(),
-                "justWindow":references.last().unwrap().window}}));
+                    }).collect();
+                    (
+                        Summary::of(&rows, versus, gekiso::replay_random(&scoped.master, chart, &deck)),
+                        live::summarize(power, scores),
+                    )
+                };
+                reference_parts.push(json!({"power":resolved.power.total,"slotPowers":resolved.power.slots,
+                    "detail":{"scores":scores,"sectionPerformance":summary,"justWindow":summary.window}}));
+                references.push(summary);
                 targets.push(opponents);
                 window_traces.push(trace);
                 cache.references = references.clone();

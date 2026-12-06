@@ -2295,12 +2295,20 @@ pub(super) fn scores_observed(
 pub(super) fn score_distribution(
     master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32], power: i32, keep_ranges: bool,
 ) -> Result<Option<std::collections::BTreeMap<[i32; 4], usize>>, String> {
+    Ok(scored_distribution(master, chart, deck, seeds, power, keep_ranges)?
+        .map(|(_, counts)| counts))
+}
+
+type ScoreCounts = std::collections::BTreeMap<[i32; 4], usize>;
+pub(crate) fn scored_distribution(
+    master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32], power: i32, keep_ranges: bool,
+) -> Result<Option<(ReplayedScores, ScoreCounts)>, String> {
     let Some(ordinary) = scoring_profiles(master, chart, deck, seeds)? else { return Ok(None); };
     let classes = control_classes(master, chart, deck, &ordinary);
     let (control, ordinary_master) = views(master, chart);
     let mut counts = std::collections::BTreeMap::new();
     Ok(settle_profiles(master, chart, deck, seeds, power, None, Some((&mut counts, keep_ranges)),
-        ordinary, classes, control, ordinary_master)?.map(|_| counts))
+        ordinary, classes, control, ordinary_master)?.map(|scores| (scores, counts)))
 }
 
 fn scoring_profiles(master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32]) -> Result<Option<Vec<(bool, bool)>>, String> {
@@ -2524,6 +2532,10 @@ fn settle_profiles(
         }
         let score_prefix = if share_group_score { &mut group_score_prefix } else { &mut sample_prefix };
         for draw in draws {
+            if score_distribution.is_some() {
+                // A reference distribution has no streaming score callback.
+                let _ = crate::clock::milliseconds();
+            }
             if generation != crate::cancellation_generation() {
                 return Err("cancelled".into());
             }

@@ -39,6 +39,74 @@ pub(crate) struct Summary {
     pub window: Option<crate::just_window::Window>,
 }
 impl Summary {
+    fn record_metrics(&mut self, range: usize, mut values: Vec<f64>) {
+        values.sort_unstable_by(f64::total_cmp);
+        self.metrics[range] = values.iter().sum::<f64>() / values.len() as f64;
+        self.minimum[range] = values[0];
+        self.maximum[range] = values[values.len() - 1];
+        self.lower_decile[range] = values[(values.len() - 1) / 10];
+    }
+
+    pub(crate) fn sampled_reference(
+        master: &Master,
+        chart: &Chart,
+        deck: &[Performer],
+        seeds: &[i32],
+        power: i32,
+    ) -> Result<Option<(Self, live::Scores)>, String> {
+        if !(8..=32).contains(&seeds.len())
+            || chart.setup.missions.as_slice() != [2, 2, 2]
+            || chart.range_percent.len() != 3
+            || !gekiso::replay_random(master, chart, deck)
+            || gekiso::replay_condition(master, chart, deck, 7012)
+            || !crate::rewards::deterministic_ranges(master, chart)
+                .is_some_and(|ranges| ranges.windows(2).all(|pair| pair[0].1 < pair[1].0))
+        {
+            return Ok(None);
+        }
+        let generation = crate::cancellation_generation();
+        let Some((scores, counts)) =
+            gekiso::scored_distribution(master, chart, deck, seeds, power, true)?
+        else {
+            return Ok(None);
+        };
+        if counts.values().sum::<usize>() != seeds.len() * 120 {
+            return Ok(None);
+        }
+        let metrics = gekiso::sections::metric_samples(master, chart, deck, seeds)?;
+        if generation != crate::cancellation_generation() {
+            return Err("cancelled".into());
+        }
+        let mut summary = Self {
+            samples: metrics.len(),
+            sampled: true,
+            ..Self::default()
+        };
+        let n = summary.samples as f64;
+        for range in 0..3 {
+            summary.record_metrics(range, metrics.iter().map(|row| f64::from(row[range])).collect());
+        }
+        // Undo the native, integer-rounded rank awards before averaging.
+        for ([total, a, b, c], count) in counts {
+            let mut base = total;
+            for (range, raw) in [a, b, c].into_iter().enumerate() {
+                let award = crate::num::i32(
+                    (i64::from(raw) * i64::from(chart.range_percent[range])) as f64 / 100.0,
+                );
+                base = base.wrapping_sub(award);
+                summary.bonus_mean += f64::from(award) * count as f64;
+                summary.range_scores[range] += f64::from(raw) * count as f64;
+            }
+            summary.base_mean += f64::from(base) * count as f64;
+            summary.total_mean += f64::from(total) * count as f64;
+        }
+        summary.base_mean /= n;
+        summary.bonus_mean /= n;
+        summary.total_mean /= n;
+        summary.range_scores.iter_mut().for_each(|score| *score /= n);
+        Ok(Some((summary, scores.scores)))
+    }
+
     pub fn of(rows: &[Observation], opponents: bool, random: bool) -> Self {
         let n = rows.len() as f64;
         let mut result = Self {
@@ -47,15 +115,8 @@ impl Summary {
             ..Self::default()
         };
         for range in 0..3 {
-            let mut values: Vec<_> = rows
-                .iter()
-                .map(|row| row.sections[range].metric as f64)
-                .collect();
-            values.sort_unstable_by(f64::total_cmp);
-            result.metrics[range] = values.iter().sum::<f64>() / n;
-            result.minimum[range] = values[0];
-            result.maximum[range] = values[values.len() - 1];
-            result.lower_decile[range] = values[(values.len() - 1) / 10];
+            result.record_metrics(range, rows.iter()
+                .map(|row| f64::from(row.sections[range].metric)).collect());
             result.range_scores[range] = rows
                 .iter()
                 .map(|row| row.sections[range].score as f64)

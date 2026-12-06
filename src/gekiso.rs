@@ -3,6 +3,7 @@ pub mod room;
 pub mod ss_reference;
 pub(crate) mod sections;
 mod factored;
+pub(crate) use factored::scored_distribution;
 pub(crate) use factored::upper::{OrdinaryUpper, OrdinaryWindow, SampleCeilings, formation_projection, mean_upper as replay_tape_mean_upper};
 use crate::{
     chart::Source,
