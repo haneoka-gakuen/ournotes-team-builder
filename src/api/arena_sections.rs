@@ -369,12 +369,56 @@ impl Engine {
 }
 
 impl Engine {
+    fn section_luck_hint(
+        &self,
+        request: &Value,
+        reference: &Value,
+        songs: &[Value],
+        sources: &[Source],
+        now: &dyn Fn() -> f64,
+        generation: u64,
+    ) -> Result<Option<Value>, String> {
+        let started = now();
+        let deadline = started + 3000.0;
+        let _preparation =
+            crate::clock::enter_preparation_deadline(crate::clock::milliseconds() + 3000.0);
+        let active = || now() < deadline && generation == crate::cancellation_generation();
+        let mut sample = json!({"request": request});
+        sample["request"]["deadline"] = json!(deadline);
+        sample["request"]["goal"] = json!({"kind": "power", "song": null});
+        let power = self.search_power(&sample["request"], started, now)?;
+        let Some(roster) = power["overall"][0]["members"].as_array().filter(|roster| {
+            roster.len() == 5 && roster.iter().any(|member| {
+                !master::rows(&reference["members"]).contains(&member)
+            })
+        }) else {
+            return Ok(None);
+        };
+        if !active() {
+            return Ok(None);
+        }
+        sample["request"]["constraints"]["requiredMembers"] = json!(roster);
+        sample["request"]["constraints"]["leader"] = roster[0].clone();
+        sample["request"]["goal"] = request["goal"].clone();
+        let songs = &songs[..2];
+        sample["request"]["goal"]["songs"] = json!(songs);
+        let mut prepared = self.prepare_arena(&sample, songs, &sources[..2])?;
+        if !active() {
+            return Ok(None);
+        }
+        let scored = self.run_prepared_arena(&sample, songs, &mut prepared, started, now, None)?;
+        Ok((generation == crate::cancellation_generation())
+            .then(|| scored["overall"].as_array().and_then(|hits| hits.first()).cloned())
+            .flatten())
+    }
+
     pub(super) fn run_arena_sections(
         &mut self,
         input: &Value,
         started: f64,
         now: &dyn Fn() -> f64,
     ) -> Result<Value, String> {
+        let generation = crate::cancellation_generation();
         let options = &input["request"]["goal"]["arena"];
         let loss = options["maxBaseLoss"].as_f64().unwrap_or(0.03);
         if !loss.is_finite() || !(0.0..=1.0).contains(&loss) {
@@ -669,7 +713,7 @@ impl Engine {
                     .then(|| master::number(&reference["score"]["mean"], f64::INFINITY)),
             });
             crate::progress::keys(&cards.members, &cards.snaps);
-            let initial = seed_teams(
+            let mut initial = seed_teams(
                 &json!({"seeds":[reference]}),
                 &reference["song"],
                 &cards.members,
@@ -691,6 +735,27 @@ impl Engine {
             }
             let player = power::player_state(&scoped.master, &request["player"]);
             let k = master::number(&request["k"], 1.0).max(1.0) as usize;
+            // The two-chart result proposes a formation; the normal section search
+            // validates its constraints and scores it on every selected chart.
+            if new_plan && shared && k == 1 && deadline.is_infinite() && !versus
+                && plan.minimum_window.is_none() && samples >= 8
+                && cards.members.len() > 5 && !cards.snaps.is_empty()
+                && request["constraints"]["noSnaps"] != true
+                && request["constraints"]["leader"].is_null()
+                && master::rows(&request["constraints"]["requiredMembers"]).is_empty()
+                && master::rows(&request["constraints"]["bindings"]).is_empty()
+                && charts.iter().all(|chart| chart.setup.missions.as_slice() == [2, 2, 2])
+                && generation == crate::cancellation_generation()
+            {
+                let hint = crate::progress::with_callback(None, || {
+                    scoped.section_luck_hint(request, reference, &songs, &sources, now, generation)
+                })?;
+                if let Some(team) = hint.as_ref().and_then(|hit| {
+                    team_from_keys(hit, &cards.members, &cards.snaps)
+                }) {
+                    initial.push(team);
+                }
+            }
             let mut publish = |hits: &[search::Hit]| {
                 crate::progress::emit_document(
                     &json!({"song":if shared {Value::Null}else{songs[0].clone()},"hits":hits.iter().map(|hit|section_hit(hit,&songs,compiled,&cards.members,&cards.snaps,reference,shared)).collect::<Vec<_>>()}),
@@ -726,7 +791,7 @@ impl Engine {
                         &cards.snaps,
                     ),
                     now,
-                    generation: crate::cancellation_generation(),
+                    generation,
                     window_policy: crate::just_window::Policy::read(&request["goal"])?,
                 },
                 charts,
