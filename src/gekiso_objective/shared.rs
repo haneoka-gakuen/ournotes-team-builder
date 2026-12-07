@@ -20,6 +20,7 @@ pub(crate) struct SharedInput<'a> {
     pub floor: f64,
     pub on_candidate: Option<CandidateListener<'a>>,
     pub sections: Option<&'a sections::Plan>,
+    pub section_reference: bool,
     pub proof: Option<&'a mut SharedProof>,
 }
 
@@ -352,6 +353,7 @@ struct Combined<'k, 'a> {
     roster: Vec<usize>,
     affine: Option<AffineMean>,
     power_groups: Vec<(usize, AffineMean)>,
+    section_reference: bool,
     warm_seed: bool,
     joint_seed_pending: bool,
     cooperative_floor: bool,
@@ -681,6 +683,7 @@ impl<'k, 'a> Combined<'k, 'a> {
             roster: Vec::new(),
             affine,
             power_groups,
+            section_reference: false,
             warm_seed,
             joint_seed_pending,
             cooperative_floor,
@@ -1673,8 +1676,9 @@ impl Objective for Combined<'_, '_> {
         // A score from another shard cannot decide the identity of a tied result.
         !self.has_team_filter()
     }
+    fn physical_positions(&self) -> bool { self.section_reference }
     fn canonical_leader(&self) -> bool {
-        self.songs
+        !self.section_reference && self.songs
             .iter()
             .all(|song| song.adapter.canonical_leader())
     }
@@ -2392,6 +2396,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
         floor,
         mut on_candidate,
         sections,
+        section_reference,
         mut proof,
     } = input;
     let started = (env.now)();
@@ -2442,7 +2447,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             let warm = crate::progress::with_callback(None, || env.run(&mut objective, Run { constraints: trial, k: 1,
                 deadline: deadline.min(started + 40.0), seeds: Vec::new(), shard: None, floor: f64::NEG_INFINITY }, None, None))?;
             if let Some(hit) = warm.hits.first() {
-                sole_formation = locked && warm.proven;
+                sole_formation = locked && warm.proven && !section_reference;
                 initial.push(hit.team.clone());
             }
         }
@@ -2651,6 +2656,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             cooperative_floor,
         );
         objective.k = k;
+        objective.section_reference = section_reference;
         objective.floor = if sections.is_some() { f64::NEG_INFINITY } else { current.get(k - 1).map_or(floor, |hit| hit.key.max(floor)) };
         if seeded {
             objective.completed = initial.clone();

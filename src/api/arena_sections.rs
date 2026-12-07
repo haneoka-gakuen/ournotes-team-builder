@@ -815,6 +815,7 @@ impl Engine {
                 cooperative_floor: false,
                 floor: f64::NEG_INFINITY,
                 on_candidate: Some(&mut publish),
+                section_reference: false,
                 sections: Some(&plan),
                 proof: Some(&mut cache.section_proof),
             });

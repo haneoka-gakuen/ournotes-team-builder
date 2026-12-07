@@ -733,6 +733,7 @@ impl<'a, 'b> Wrapper<'a, 'b> {
     }
 }
 impl Objective for Wrapper<'_, '_> {
+    fn physical_positions(&self) -> bool { true }
     fn has_team_filter(&self) -> bool {
         true
     }
