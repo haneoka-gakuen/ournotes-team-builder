@@ -869,8 +869,23 @@ struct FixedChoice {
     lottery: bool,
     supported: bool,
 }
-type RushContextKey = (usize, Vec<(i32, i32)>);
-type RushContextEntry = (Arc<Context>, Arc<Context>, Arc<Weights>, usize);
+fn performer_key_bytes(key: &Vec<Performer>) -> usize {
+    key.capacity() * std::mem::size_of::<Performer>()
+        + key
+            .iter()
+            .map(|actor| {
+                (actor.tag_ids.capacity()
+                    + actor.live_skill_categories.capacity()
+                    + actor.gekisou_skill_categories.capacity())
+                    * std::mem::size_of::<i32>()
+                    + (actor.support_skills.capacity()
+                        + actor.gekisou_support_skills.capacity())
+                        * std::mem::size_of::<(i32, i32)>()
+            })
+            .sum::<usize>()
+}
+type RushContextKey = (Vec<Performer>, Vec<(i32, i32)>);
+type RushContextEntry = (Arc<Context>, Arc<Weights>, usize);
 type WeightedContext = (Arc<Context>, Arc<Weights>);
 struct RushProjection {
     weights: Arc<Weights>,
@@ -973,7 +988,6 @@ pub struct Kernel<'a> {
     rush_projection_bytes: usize,
     rush_contexts: HashMap<RushContextKey, RushContextEntry>,
     rush_context_order: VecDeque<RushContextKey>,
-    rush_context_bases: HashMap<usize, (usize, usize)>,
     rush_context_bytes: usize,
     seeded_context_order: VecDeque<Vec<Performer>>,
     seeded_context_bytes: usize,
@@ -1826,7 +1840,6 @@ impl<'a> Kernel<'a> {
             rush_projection_bytes: 0,
             rush_contexts: HashMap::default(),
             rush_context_order: VecDeque::new(),
-            rush_context_bases: HashMap::default(),
             rush_context_bytes: 0,
             seeded_context_order: VecDeque::new(),
             seeded_context_bytes: 0,
@@ -3432,8 +3445,7 @@ impl<'a> Kernel<'a> {
     }
     fn seeded_context_of(&mut self, deck: &[Performer]) -> Result<Arc<Context>, String> {
         if let Some(plan) = gekiso::RushSupportPlan::new(self.master, self.chart, deck) {
-            let base = self.seeded_context_raw(&plan.deck, true)?;
-            if let Some((context, _)) = self.rush_context_of(&plan, base)? {
+            if let Some((context, _)) = self.rush_context_of(&plan)? {
                 return Ok(context);
             }
         }
@@ -3442,13 +3454,15 @@ impl<'a> Kernel<'a> {
     fn rush_context_of(
         &mut self,
         plan: &gekiso::RushSupportPlan,
-        base: Arc<Context>,
     ) -> Result<Option<WeightedContext>, String> {
-        let key = (Arc::as_ptr(&base) as usize, plan.rows.clone());
-        if let Some((_, context, weights, _)) = self.rush_contexts.get(&key) {
+        // Use the existing trace cache identity. The support commands retain their
+        // physical owners and their order, even after the trace itself is evicted.
+        let key = (self.seeded_context_key(&plan.deck), plan.rows.clone());
+        if let Some((context, weights, _)) = self.rush_contexts.get(&key) {
             return Ok(Some((Arc::clone(context), Arc::clone(weights))));
         }
         let generation = crate::cancellation_generation();
+        let base = self.seeded_context_for_key(&plan.deck, true, key.0.clone())?;
         let Some(context) = plan.apply(self.master, self.chart, &base) else {
             return Ok(None);
         };
@@ -3464,48 +3478,18 @@ impl<'a> Kernel<'a> {
             + (weights.general.capacity()
                 + weights.judgements.iter().map(Vec::capacity).sum::<usize>())
                 * 8;
-        let bytes = 128
-            + 2 * key.1.capacity() * std::mem::size_of::<(i32, i32)>()
-            + context.retained_bytes()
-            + weight_bytes;
-        let base_bytes = base.retained_bytes();
+        let key_bytes = performer_key_bytes(&key.0) + key.1.capacity() * std::mem::size_of::<(i32, i32)>();
+        let bytes = 256 + 2 * key_bytes + context.retained_bytes() + weight_bytes;
         const LIMIT: usize = 8 * 1024 * 1024;
-        if bytes + base_bytes <= LIMIT {
-            while !self.rush_contexts.is_empty()
-                && (self.rush_context_bytes
-                    + bytes
-                    + if self.rush_context_bases.contains_key(&key.0) {
-                        0
-                    } else {
-                        base_bytes
-                    }
-                    > LIMIT
-                    || self.rush_contexts.len() >= 128)
-            {
+        if bytes <= LIMIT {
+            while self.rush_context_bytes + bytes > LIMIT || self.rush_contexts.len() >= 128 {
                 let old = self.rush_context_order.pop_front().unwrap();
-                let (_, _, _, size) = self.rush_contexts.remove(&old).unwrap();
+                let (_, _, size) = self.rush_contexts.remove(&old).unwrap();
                 self.rush_context_bytes -= size;
-                let entry = self.rush_context_bases.get_mut(&old.0).unwrap();
-                entry.0 -= 1;
-                if entry.0 == 0 {
-                    let (_, size) = self.rush_context_bases.remove(&old.0).unwrap();
-                    self.rush_context_bytes -= size;
-                }
             }
-            let entry = self
-                .rush_context_bases
-                .entry(key.0)
-                .or_insert((0, base_bytes));
-            if entry.0 == 0 {
-                self.rush_context_bytes += base_bytes;
-            }
-            entry.0 += 1;
             self.rush_context_bytes += bytes;
             self.rush_context_order.push_back(key.clone());
-            self.rush_contexts.insert(
-                key,
-                (base, Arc::clone(&context), Arc::clone(&weights), bytes),
-            );
+            self.rush_contexts.insert(key, (Arc::clone(&context), Arc::clone(&weights), bytes));
         }
         Ok(Some((context, weights)))
     }
@@ -3610,6 +3594,14 @@ impl<'a> Kernel<'a> {
         trace: bool,
     ) -> Result<Arc<Context>, String> {
         let key = self.seeded_context_key(deck);
+        self.seeded_context_for_key(deck, trace, key)
+    }
+    fn seeded_context_for_key(
+        &mut self,
+        deck: &[Performer],
+        trace: bool,
+        key: Vec<Performer>,
+    ) -> Result<Arc<Context>, String> {
         if let Some((context, _)) = self.seeded_contexts.get(&key) {
             let recorded = if context.draws.is_empty() {
                 context.rush_trace.is_some()
@@ -3629,19 +3621,7 @@ impl<'a> Kernel<'a> {
         if generation != crate::cancellation_generation() {
             return Err("cancelled".into());
         }
-        let key_bytes = key.capacity() * std::mem::size_of::<Performer>()
-            + key
-                .iter()
-                .map(|actor| {
-                    (actor.tag_ids.capacity()
-                        + actor.live_skill_categories.capacity()
-                        + actor.gekisou_skill_categories.capacity())
-                        * std::mem::size_of::<i32>()
-                        + (actor.support_skills.capacity()
-                            + actor.gekisou_support_skills.capacity())
-                            * std::mem::size_of::<(i32, i32)>()
-                })
-                .sum::<usize>();
+        let key_bytes = performer_key_bytes(&key);
         let bytes = 256 + 2 * key_bytes + context.retained_bytes();
         const LIMIT: usize = 8 * 1024 * 1024;
         if bytes <= LIMIT {
@@ -5173,8 +5153,8 @@ impl Kernel<'_> {
                     && draw
                         .up
                         .iter()
-                        .chain(&draw.gk)
-                        .chain(&draw.luck)
+                        .chain(draw.gk.iter())
+                        .chain(draw.luck.iter())
                         .all(|value| value.is_finite() && *value >= 0.0)
             };
             if !valid(&base) || base.draws.iter().any(|draw| !valid(draw)) {
@@ -5198,19 +5178,7 @@ impl Kernel<'_> {
                 .max()
                 .unwrap_or(base.rush_changes)
                 + 2 * self.chart.setup.fevers.len();
-            let key_bytes = key.capacity() * std::mem::size_of::<Performer>()
-                + key
-                    .iter()
-                    .map(|actor| {
-                        (actor.tag_ids.capacity()
-                            + actor.live_skill_categories.capacity()
-                            + actor.gekisou_skill_categories.capacity())
-                            * std::mem::size_of::<i32>()
-                            + (actor.support_skills.capacity()
-                                + actor.gekisou_support_skills.capacity())
-                                * std::mem::size_of::<(i32, i32)>()
-                    })
-                    .sum::<usize>();
+            let key_bytes = performer_key_bytes(&key);
             let bytes = 256
                 + 2 * key_bytes
                 + std::mem::size_of::<Weights>()
@@ -5366,8 +5334,8 @@ impl Kernel<'_> {
         let valid = |draw: &Context| {
             draw.up
                 .iter()
-                .chain(&draw.gk)
-                .chain(&draw.luck)
+                .chain(draw.gk.iter())
+                .chain(draw.luck.iter())
                 .all(|value| value.is_finite() && *value >= 0.0)
         };
         if !valid(&context) || context.draws.iter().any(|draw| !valid(draw)) {
@@ -5376,8 +5344,8 @@ impl Kernel<'_> {
         let weights = self
             .rush_contexts
             .values()
-            .find(|(_, cached, _, _)| Arc::ptr_eq(cached, &context))
-            .map(|(_, _, weights, _)| Arc::clone(weights))
+            .find(|(cached, _, _)| Arc::ptr_eq(cached, &context))
+            .map(|(_, weights, _)| Arc::clone(weights))
             .unwrap_or_else(|| Arc::new(note_weights(self.master, self.chart, &context)));
         let Some(coefficients) =
             crate::rewards::order_score_coefficients(self.master, self.chart, &weights, &slots)

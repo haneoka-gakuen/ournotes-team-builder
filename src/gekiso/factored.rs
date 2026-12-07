@@ -592,10 +592,10 @@ pub(super) fn just_context(master: &Master, chart: &Chart, deck: &[Performer]) -
     let context = Context {
         life: Some(Arc::new(lives)),
         live_life: Some(Arc::new(event_life)),
-        judgement,
-        gk: vec![1.0; n],
+        judgement: Arc::new(judgement),
+        gk: Arc::new(vec![1.0; n]),
         up: vec![1.0; n],
-        luck: vec![1.0; n],
+        luck: Arc::new(vec![1.0; n]),
         seeds: 1,
         factor_commands: 0,
         factor_peak: 0.0,

@@ -436,6 +436,13 @@ enum FrameBucket<T> {
     Many(Vec<T>),
 }
 impl<T> FrameBucket<T> {
+    fn clear(&mut self) {
+        match self {
+            Self::Many(items) => items.clear(),
+            _ => *self = Self::Empty,
+        }
+    }
+
     fn push(&mut self, value: T) {
         match self {
             Self::Empty => *self = Self::One(value),
@@ -545,6 +552,31 @@ impl<'a> Incremental<'a> {
             pending_fixed: None,
             rank_bonus: 0,
         }
+    }
+    /// Start another independent factor observation on the same chart. Only the
+    /// occupied frames were written; retain their allocations across seed draws.
+    pub(crate) fn reset_factor_observations(&mut self) {
+        debug_assert!(self.calculator.factors_only && self.replay.is_none());
+        debug_assert!(self.fixed.is_empty() && self.pending_fixed.is_none() && self.score == 0);
+        for (chunk, occupied) in self.occupied.iter_mut().enumerate() {
+            let mut frames = std::mem::take(occupied);
+            while frames != 0 {
+                let at = frames.trailing_zeros() as usize;
+                frames &= frames - 1;
+                if !self.notes[chunk][at].is_empty() {
+                    Rc::make_mut(&mut self.notes[chunk])[at].clear();
+                }
+                if !self.factors[chunk][at].is_empty() {
+                    Rc::make_mut(&mut self.factors[chunk])[at].clear();
+                    Rc::make_mut(&mut self.diffs[chunk])[at] = Diff::default();
+                }
+            }
+        }
+        self.calculator.factors = Factors::default();
+        self.calculator.observations.clear();
+        self.previous = -1;
+        self.added = -1;
+        self.last_command = -1;
     }
     pub(crate) fn note_factor_commands(&self) -> Vec<(i32, i32)> {
         self.factors
@@ -808,5 +840,46 @@ impl<'a> Incremental<'a> {
             self.rank_bonus = self.rank_bonus.wrapping_add(value);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_factor_replay_matches_fresh_draws() {
+        let master = crate::master::compile(&serde_json::json!({})).unwrap();
+        let fresh = || {
+            let mut calc = Calculator::new(&master.live, 1, 1.0, 1, 1.0);
+            calc.factors_only = true;
+            Incremental::new(calc, 10_000)
+        };
+        let mut reused = fresh();
+        let combo = Combo::default();
+        for count in [10, 0, 1, 3, 0, 10] {
+            reused.reset_factor_observations();
+            let mut expected = fresh();
+            for replay in [&mut reused, &mut expected] {
+                for owner in (0..count).rev() {
+                    replay.add_factor(FactorCommand {
+                        time: 500, owner, note: (owner + 1) * 311, ..FactorCommand::default()
+                    });
+                    replay.add_note(500, 80, owner, 1, 1);
+                }
+                replay.add_note(2_000, 75, 25, 1, 1);
+                replay.calculate(2_000, &combo, None).unwrap();
+                // Add a command before an already settled note and replay that frame.
+                replay.add_factor(FactorCommand { time: 300, owner: 1, note: 427, ..FactorCommand::default() });
+                replay.calculate(2_000, &combo, None).unwrap();
+            }
+            let observations = |score: &Incremental| {
+                score.calculator.observations.iter().map(|(id, x)| {
+                    (*id, x.life, x.score_type, [x.note, x.gk, x.luck, x.judge].map(f64::to_bits))
+                }).collect::<Vec<_>>()
+            };
+            assert_eq!(observations(&reused), observations(&expected));
+            assert_eq!(reused.note_factor_commands(), expected.note_factor_commands());
+        }
     }
 }

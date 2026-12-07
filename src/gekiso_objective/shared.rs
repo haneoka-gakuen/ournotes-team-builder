@@ -2943,7 +2943,7 @@ impl Kernel<'_> {
         if self.healthy && self.steady_life && power > 0
             && self.chart.range_percent.iter().all(|&percent| percent >= 0)
             && context.judgement.iter().all(|&grade| grade == 5 || grade == 6)
-            && context.gk.iter().chain(&context.luck).chain(&context.up)
+            && context.gk.iter().chain(context.luck.iter()).chain(&context.up)
                 .chain(&self.chart.note_frac).chain(&self.chart.judge_frac)
                 .chain([&self.master.live.adjustment, &self.chart.difficulty_factor])
                 .all(|&value| value.is_finite() && value >= 0.0)

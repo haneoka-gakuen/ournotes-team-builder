@@ -848,14 +848,14 @@ impl Compiler {
             debug_assert_eq!(fast.luck, original.luck, "converter counted luck");
         }
         let context = Arc::new(if let Some(fast) = fast { fast } else { gekiso::context_fixed(master, chart, &deck, &[0])? });
-        let result = if let Some((id, previous)) = self.traces.get(&context.judgement) {
+        let result = if let Some((id, previous)) = self.traces.get(context.judgement.as_slice()) {
             (*id, Arc::clone(previous))
         } else {
             self.next += 1;
             self.bytes += context.retained_bytes()
                 + context.judgement.capacity() * std::mem::size_of::<usize>();
             self.traces
-                .insert(context.judgement.clone(), (self.next, Arc::clone(&context)));
+                .insert(context.judgement.to_vec(), (self.next, Arc::clone(&context)));
             (self.next, context)
         };
         self.conversions
