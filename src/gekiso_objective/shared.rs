@@ -1553,7 +1553,14 @@ impl<'k, 'a> Combined<'k, 'a> {
                             if let Some(upper) = adapter.assignment_bound(members, t, assigned, from) {
                                 bounds[index] = bounds[index].min(upper);
                             }
-                            if from == 5 && !reuses_direct_bound {
+                            // Only the combined certified ceilings can exclude this team. For the
+                            // three-LUCK score reference, keep this chart's existing ceiling if
+                            // it already meets its target instead of starting another seeded replay.
+                            let meets_reference_target = self.section_reference
+                                && !adapter.kernel.seeds.is_empty()
+                                && adapter.kernel.chart.setup.missions == [2, 2, 2]
+                                && bounds[index] < target;
+                            if from == 5 && !reuses_direct_bound && !meets_reference_target {
                                 let team = team.get_or_insert_with(|| Team {
                                     members: members.to_vec(), snaps: assigned.to_vec(),
                                 });
