@@ -918,6 +918,7 @@ pub fn music_view(
         if let Some(challenge) = master
             .challenge_music
             .iter()
+            .chain(master.trial_music.iter())
             .find(|r| r.event_id == event && r.music_id == song_id)
         {
             if challenge.music_type != 0 {
