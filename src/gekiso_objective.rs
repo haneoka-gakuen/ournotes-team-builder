@@ -7100,7 +7100,7 @@ impl<'k, 'a> Adapter<'k, 'a> {
 
     fn shared_joint_upper(&mut self, members: &[usize], assigned: &[i32], from: usize, totals: Totals, cutoff: f64) -> Option<f64> {
         let bound = self.deterministic.as_mut()?;
-        if self.defer_assignment_prices && !bound.ensure_assignment_prices(members) { return None; }
+        if self.defer_assignment_prices && !bound.ensure_assignment_prices(members, self.kernel.criterion == Criterion::Mean && !self.kernel.seeds.is_empty() && self.kernel.chart.setup.missions == [2, 2, 2]) { return None; }
         Some(bound.joint_score_ceiling(members, assigned, from, self.base_power, (totals, cutoff), self.kernel.criterion))
     }
     fn roster_upper(&mut self, members: &[usize], from: usize, limit: f64) -> Option<f64> {
@@ -7404,7 +7404,12 @@ impl<'k, 'a> Adapter<'k, 'a> {
             bound.score_ceiling(members, assigned, from, totals.power, self.kernel.criterion);
         if from < 5 && upper > limit {
             if !self.combo_priced {
-                bound.prepare_score_assignment(members, &self.combo_options);
+                if self.kernel.criterion == Criterion::Mean && !self.kernel.seeds.is_empty()
+                    && self.kernel.chart.setup.missions == [2, 2, 2] {
+                    bound.prepare_mean_prices(members, &self.combo_options);
+                } else {
+                    bound.prepare_score_assignment(members, &self.combo_options);
+                }
                 self.combo_priced = true;
             }
             upper = upper.min(bound.joint_score_ceiling(
