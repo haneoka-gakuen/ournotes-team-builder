@@ -1377,6 +1377,7 @@ struct Recovery {
     amount: i32,
 }
 pub(crate) struct Lives {
+    pub(crate) final_life: f64,
     pub(crate) note: Vec<f64>,
     pub(crate) gate: HashMap<usize, f64>,
 }
@@ -1565,7 +1566,7 @@ impl LifeProgram {
                     for &event in &self.events {
                         gate.entry(event).or_insert(0.0);
                     }
-                    return Some(Lives { note, gate });
+                    return Some(Lives { note, gate, final_life: life });
                 }
                 cursor = index + 1;
                 damage += 1;
@@ -1582,7 +1583,7 @@ impl LifeProgram {
                 );
             }
         }
-        Some(Lives { note, gate })
+        Some(Lives { note, gate, final_life: life })
     }
 }
 pub(crate) fn lives(
@@ -1670,10 +1671,17 @@ pub(crate) fn lives(
         replay.note[i] = replay.life;
         replay.processed = i + 1;
     }
-    Lives {
-        note: replay.note,
-        gate,
-    }
+    // A recovery on the final delivery frame can change the LIVE result even
+    // when there are no later judged notes. Preserve the score-time trace.
+    let note = std::mem::take(&mut replay.note);
+    let final_life = if replay.pending.is_empty() {
+        replay.life
+    } else {
+        replay.note = note.clone();
+        replay.settle(i64::MAX);
+        replay.life
+    };
+    Lives { note, gate, final_life }
 }
 struct Active {
     end: i32,
@@ -2246,6 +2254,30 @@ pub(crate) fn sample(input: &Input, index: usize) -> Result<(f64, f64, Vec<usize
     let health = scorer.life_cache[&(recoveries, trajectory)].0.note.iter().copied().fold(input.life_base, f64::min);
     Ok((score, health, converted))
 }
+/// Evaluate the original note and LIFE outcome of every activation order for a trial.
+pub(crate) fn trial_scores(
+    input: &Input,
+    passes: impl Fn(f64, f64, &[usize]) -> bool,
+    stopped: impl Fn() -> bool,
+) -> Option<(Scores, usize)> {
+    let grades = input.judgements.clone().unwrap_or_else(|| vec![5; input.times.len()]);
+    let mut scorer = PlayScorer::new(input, &grades);
+    let mut values = Vec::with_capacity(120);
+    let mut passed = 0;
+    for order in orders() {
+        if stopped() { return None; }
+        let score = scorer.order(order, None);
+        let trajectory = scorer.trajectory(order);
+        let recoveries = order.map(|slot| input.slots.get(slot).map_or(0, |slot| slot.recovery));
+        let life = scorer.life_cache[&(recoveries, trajectory)].0.final_life;
+        if life > 0.0 && passes(score, life, &scorer.trajectories[trajectory].0) {
+            passed += 1;
+        }
+        values.push(score);
+    }
+    Some((summarize(input.power, values), passed))
+}
+
 pub fn score(input: &Input) -> Result<Scores, String> {
     score_internal(input, false).map(|value| value.0)
 }

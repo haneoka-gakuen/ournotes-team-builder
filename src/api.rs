@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Weak;
 use std::sync::{Arc, Mutex};
+mod trial;
 mod gekiso_result_cache;
 mod arena;
 mod arena_sections;
@@ -2934,6 +2935,8 @@ impl Engine {
                 single["deadline"] = json!(song_deadline);
             }
             let mut response = match kind {
+                "score" | "gekiso" if single["trialObjective"].is_object() =>
+                    self.search_trial(&single, started, now)?,
                 "power" | "potential" => self.search_power(&single, started, now)?,
                 "score" => self.search_score(&single, started, now)?,
                 "event" => {
