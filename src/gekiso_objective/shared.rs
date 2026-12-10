@@ -2386,6 +2386,16 @@ fn initial_hit(env: &Environment<'_>, charts: &mut [Chart], music: &[Music], see
     Ok(Some(Hit { team: team.clone(), power: powers/count, slot_powers, key: total/count, detail, totals: Totals::default() }))
 }
 
+fn locked_just_positions_equivalent(env: &Environment<'_>, charts: &[Chart], team: &Team) -> bool {
+    if env.window_policy.is_some() || !search::valid_seed(env.members, env.snaps, &env.constraints, team) {
+        return false;
+    }
+    let deck: Vec<_> = team.members.iter().zip(&team.snaps).map(|(&member, &snap)| {
+        Performer::from_member(env.master, &env.members[member], (snap >= 0).then(|| &env.snaps[snap as usize]))
+    }).collect();
+    charts.iter().all(|chart| gekiso::locked_just_positions_equivalent(env.master, chart, &deck))
+}
+
 pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, String> {
     let SharedInput {
         env,
@@ -2414,14 +2424,26 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
     let weighted_scout = charts.len() >= 48 && k == 1 && initial.is_empty() && env.window_policy.is_none()
         && env.constraints.leader.is_none() && env.constraints.bindings.is_empty()
         && env.constraints.required_members.is_empty();
+    let constraints = &env.constraints;
+    let locked = constraints.leader.filter(|&leader| leader >= 0).is_some_and(|leader| {
+        let members: BTreeSet<_> = constraints.required_members.iter().copied()
+            .chain(constraints.bindings.keys().copied()).chain(std::iter::once(leader as usize)).collect();
+        members.len() == 5 && members.iter().all(|member| constraints.bindings.contains_key(member))
+    }) && shard.is_none() && k == 1;
+    if let Some(hit) = sections
+        .filter(|plan| locked && plan.opponents.iter().all(Option::is_none) && plan.minimum_window.is_none())
+        .and_then(|plan| plan.reference_hit.as_ref())
+        .filter(|hit| locked_just_positions_equivalent(&env, charts, &hit.team))
+        .filter(|_| (env.now)() < deadline && env.generation == crate::cancellation_generation())
+    {
+        if let Some(callback) = on_candidate.as_deref_mut() {
+            callback(std::slice::from_ref(hit));
+        }
+        return Ok(search::Output { hits: vec![hit.clone()], proven: true, bound: None,
+            stats: search::Stats { elapsed_ms: (env.now)() - started, ..Default::default() } });
+    }
     let mut early = None;
     if !resumed && !seeded && !defer_warm_start && !weighted_scout && sections.is_none() {
-        let constraints = &env.constraints;
-        let locked = constraints.leader.filter(|&leader| leader >= 0).is_some_and(|leader| {
-            let members: BTreeSet<_> = constraints.required_members.iter().copied()
-                .chain(constraints.bindings.keys().copied()).chain(std::iter::once(leader as usize)).collect();
-            members.len() == 5 && members.iter().all(|member| constraints.bindings.contains_key(member))
-        }) && shard.is_none() && k == 1;
         let mut sole_formation = false;
         if initial.is_empty() && k == 1 && charts.len() >= 8 && env.window_policy.is_some()
             && !locked
@@ -2454,7 +2476,8 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             let warm = crate::progress::with_callback(None, || env.run(&mut objective, Run { constraints: trial, k: 1,
                 deadline: deadline.min(started + 40.0), seeds: Vec::new(), shard: None, floor: f64::NEG_INFINITY }, None, None))?;
             if let Some(hit) = warm.hits.first() {
-                sole_formation = locked && warm.proven && !section_reference;
+                sole_formation = locked && warm.proven
+                    && (!section_reference || locked_just_positions_equivalent(&env, charts, &hit.team));
                 initial.push(hit.team.clone());
             }
         }
