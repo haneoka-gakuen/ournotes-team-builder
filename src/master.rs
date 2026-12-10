@@ -441,6 +441,7 @@ struct MasterData {
     pub songs: BTreeMap<i32, Song>,
     pub score_ranks: BTreeMap<i32, Vec<ScoreRank>>,
     pub challenge_music: Vec<ChallengeMusic>,
+    pub trial_music: Vec<ChallengeMusic>,
     pub events: BTreeMap<i32, Event>,
     pub live_challenge_points: BTreeMap<i32, i32>,
     pub boosts: Vec<Boost>,
@@ -480,6 +481,7 @@ pub struct Master {
     pub songs: Arc<BTreeMap<i32, Song>>,
     pub score_ranks: Arc<BTreeMap<i32, Vec<ScoreRank>>>,
     pub challenge_music: Arc<Vec<ChallengeMusic>>,
+    pub trial_music: Arc<Vec<ChallengeMusic>>,
     pub events: Arc<BTreeMap<i32, Event>>,
     pub live_challenge_points: Arc<BTreeMap<i32, i32>>,
     pub boosts: Arc<Vec<Boost>>,
@@ -521,6 +523,7 @@ impl From<MasterData> for Master {
             songs: Arc::new(data.songs),
             score_ranks: Arc::new(data.score_ranks),
             challenge_music: Arc::new(data.challenge_music),
+            trial_music: Arc::new(data.trial_music),
             events: Arc::new(data.events),
             live_challenge_points: Arc::new(data.live_challenge_points),
             boosts: Arc::new(data.boosts),
@@ -1181,6 +1184,15 @@ pub fn compile(data: &Value) -> Result<Master, String> {
                 event_id: int(&r["eventId"]),
                 music_id: int(&r["liveMusicId"]),
                 music_type: int(&r["musicType"]),
+            })
+            .collect(),
+        trial_music: rows(&data["trialMusic"])
+            .iter()
+            .map(|r| ChallengeMusic {
+                id: int(&r["id"]),
+                event_id: int(&r["eventId"]),
+                music_id: int(&r["liveMusicId"]),
+                music_type: int(field(r, "musicType", "liveMusicType")),
             })
             .collect(),
         events,
