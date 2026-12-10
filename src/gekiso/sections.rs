@@ -132,7 +132,12 @@ pub(crate) fn metric_samples(master: &Master, chart: &Chart, deck: &[Performer],
         for (maximum, count) in capacity.iter_mut().zip(count) { *maximum = (*maximum).max(count); }
     }
     let runs = if super::replay_random(master, chart, deck) { seeds.to_vec() } else { vec![seeds.first().copied().unwrap_or(0)] };
+    let generation = crate::cancellation_generation();
     let batches = crate::parallel::map(&runs, |&seed| {
+        let _ = crate::clock::milliseconds();
+        if generation != crate::cancellation_generation() {
+            return Err("cancelled".into());
+        }
         let values = Mutex::new(vec![[0; 3]; 120]);
         let record = |model: &Model<'_>, orders: &[usize]| {
             let g = model.gk.as_ref().unwrap();
@@ -141,7 +146,7 @@ pub(crate) fn metric_samples(master: &Master, chart: &Chart, deck: &[Performer],
             for &order in orders { for &alias in &aliases[order] { values[alias] = metrics; } }
         };
         let tree = ReplayTree::<true, true> { chart, events: &events, chronological: chronological.clone(),
-            generation: crate::cancellation_generation(), deadline: f64::INFINITY, observe: None, upper: &[], multiplicities: &[],
+            generation, deadline: f64::INFINITY, observe: None, upper: &[], multiplicities: &[],
             stopped: AtomicBool::new(false), detail: Some(&record) };
         let mut model = Model::with_live_capacity(master, deck, &chart.full.notes, &events[orders[0]], chart.params(), Some(&chart.setup), (seed, false, Some(&capacity)))?;
         chart.fixed_life(&mut model);

@@ -20,6 +20,7 @@ pub(crate) struct SharedInput<'a> {
     pub floor: f64,
     pub on_candidate: Option<CandidateListener<'a>>,
     pub sections: Option<&'a sections::Plan>,
+    pub section_reference: bool,
     pub proof: Option<&'a mut SharedProof>,
 }
 
@@ -352,6 +353,7 @@ struct Combined<'k, 'a> {
     roster: Vec<usize>,
     affine: Option<AffineMean>,
     power_groups: Vec<(usize, AffineMean)>,
+    section_reference: bool,
     warm_seed: bool,
     joint_seed_pending: bool,
     cooperative_floor: bool,
@@ -681,6 +683,7 @@ impl<'k, 'a> Combined<'k, 'a> {
             roster: Vec::new(),
             affine,
             power_groups,
+            section_reference: false,
             warm_seed,
             joint_seed_pending,
             cooperative_floor,
@@ -1550,7 +1553,14 @@ impl<'k, 'a> Combined<'k, 'a> {
                             if let Some(upper) = adapter.assignment_bound(members, t, assigned, from) {
                                 bounds[index] = bounds[index].min(upper);
                             }
-                            if from == 5 && !reuses_direct_bound {
+                            // Only the combined certified ceilings can exclude this team. For the
+                            // three-LUCK score reference, keep this chart's existing ceiling if
+                            // it already meets its target instead of starting another seeded replay.
+                            let meets_reference_target = self.section_reference
+                                && !adapter.kernel.seeds.is_empty()
+                                && adapter.kernel.chart.setup.missions == [2, 2, 2]
+                                && bounds[index] < target;
+                            if from == 5 && !reuses_direct_bound && !meets_reference_target {
                                 let team = team.get_or_insert_with(|| Team {
                                     members: members.to_vec(), snaps: assigned.to_vec(),
                                 });
@@ -1673,8 +1683,9 @@ impl Objective for Combined<'_, '_> {
         // A score from another shard cannot decide the identity of a tied result.
         !self.has_team_filter()
     }
+    fn physical_positions(&self) -> bool { self.section_reference }
     fn canonical_leader(&self) -> bool {
-        self.songs
+        !self.section_reference && self.songs
             .iter()
             .all(|song| song.adapter.canonical_leader())
     }
@@ -2375,6 +2386,16 @@ fn initial_hit(env: &Environment<'_>, charts: &mut [Chart], music: &[Music], see
     Ok(Some(Hit { team: team.clone(), power: powers/count, slot_powers, key: total/count, detail, totals: Totals::default() }))
 }
 
+fn locked_just_positions_equivalent(env: &Environment<'_>, charts: &[Chart], team: &Team) -> bool {
+    if env.window_policy.is_some() || !search::valid_seed(env.members, env.snaps, &env.constraints, team) {
+        return false;
+    }
+    let deck: Vec<_> = team.members.iter().zip(&team.snaps).map(|(&member, &snap)| {
+        Performer::from_member(env.master, &env.members[member], (snap >= 0).then(|| &env.snaps[snap as usize]))
+    }).collect();
+    charts.iter().all(|chart| gekiso::locked_just_positions_equivalent(env.master, chart, &deck))
+}
+
 pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, String> {
     let SharedInput {
         env,
@@ -2392,6 +2413,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
         floor,
         mut on_candidate,
         sections,
+        section_reference,
         mut proof,
     } = input;
     let started = (env.now)();
@@ -2402,14 +2424,26 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
     let weighted_scout = charts.len() >= 48 && k == 1 && initial.is_empty() && env.window_policy.is_none()
         && env.constraints.leader.is_none() && env.constraints.bindings.is_empty()
         && env.constraints.required_members.is_empty();
+    let constraints = &env.constraints;
+    let locked = constraints.leader.filter(|&leader| leader >= 0).is_some_and(|leader| {
+        let members: BTreeSet<_> = constraints.required_members.iter().copied()
+            .chain(constraints.bindings.keys().copied()).chain(std::iter::once(leader as usize)).collect();
+        members.len() == 5 && members.iter().all(|member| constraints.bindings.contains_key(member))
+    }) && shard.is_none() && k == 1;
+    if let Some(hit) = sections
+        .filter(|plan| locked && plan.opponents.iter().all(Option::is_none) && plan.minimum_window.is_none())
+        .and_then(|plan| plan.reference_hit.as_ref())
+        .filter(|hit| locked_just_positions_equivalent(&env, charts, &hit.team))
+        .filter(|_| (env.now)() < deadline && env.generation == crate::cancellation_generation())
+    {
+        if let Some(callback) = on_candidate.as_deref_mut() {
+            callback(std::slice::from_ref(hit));
+        }
+        return Ok(search::Output { hits: vec![hit.clone()], proven: true, bound: None,
+            stats: search::Stats { elapsed_ms: (env.now)() - started, ..Default::default() } });
+    }
     let mut early = None;
     if !resumed && !seeded && !defer_warm_start && !weighted_scout && sections.is_none() {
-        let constraints = &env.constraints;
-        let locked = constraints.leader.filter(|&leader| leader >= 0).is_some_and(|leader| {
-            let members: BTreeSet<_> = constraints.required_members.iter().copied()
-                .chain(constraints.bindings.keys().copied()).chain(std::iter::once(leader as usize)).collect();
-            members.len() == 5 && members.iter().all(|member| constraints.bindings.contains_key(member))
-        }) && shard.is_none() && k == 1;
         let mut sole_formation = false;
         if initial.is_empty() && k == 1 && charts.len() >= 8 && env.window_policy.is_some()
             && !locked
@@ -2442,7 +2476,8 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             let warm = crate::progress::with_callback(None, || env.run(&mut objective, Run { constraints: trial, k: 1,
                 deadline: deadline.min(started + 40.0), seeds: Vec::new(), shard: None, floor: f64::NEG_INFINITY }, None, None))?;
             if let Some(hit) = warm.hits.first() {
-                sole_formation = locked && warm.proven;
+                sole_formation = locked && warm.proven
+                    && (!section_reference || locked_just_positions_equivalent(&env, charts, &hit.team));
                 initial.push(hit.team.clone());
             }
         }
@@ -2651,6 +2686,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             cooperative_floor,
         );
         objective.k = k;
+        objective.section_reference = section_reference;
         objective.floor = if sections.is_some() { f64::NEG_INFINITY } else { current.get(k - 1).map_or(floor, |hit| hit.key.max(floor)) };
         if seeded {
             objective.completed = initial.clone();
@@ -2937,7 +2973,7 @@ impl Kernel<'_> {
         if self.healthy && self.steady_life && power > 0
             && self.chart.range_percent.iter().all(|&percent| percent >= 0)
             && context.judgement.iter().all(|&grade| grade == 5 || grade == 6)
-            && context.gk.iter().chain(&context.luck).chain(&context.up)
+            && context.gk.iter().chain(context.luck.iter()).chain(&context.up)
                 .chain(&self.chart.note_frac).chain(&self.chart.judge_frac)
                 .chain([&self.master.live.adjustment, &self.chart.difficulty_factor])
                 .all(|&value| value.is_finite() && value >= 0.0)

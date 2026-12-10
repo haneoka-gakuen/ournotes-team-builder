@@ -3,6 +3,7 @@ pub mod room;
 pub mod ss_reference;
 pub(crate) mod sections;
 mod factored;
+pub(crate) use factored::{locked_just_positions_equivalent, scored_distribution};
 pub(crate) use factored::upper::{OrdinaryUpper, OrdinaryWindow, SampleCeilings, formation_projection, mean_upper as replay_tape_mean_upper};
 use crate::{
     chart::Source,
@@ -96,10 +97,10 @@ pub struct Nominal {
 pub struct Context {
     pub(crate) life: Option<Arc<Vec<i32>>>,
     pub(crate) live_life: Option<Arc<Vec<i32>>>,
-    pub judgement: Vec<usize>,
-    pub gk: Vec<f64>,
+    pub judgement: Arc<Vec<usize>>,
+    pub gk: Arc<Vec<f64>>,
     pub up: Vec<f64>,
-    pub luck: Vec<f64>,
+    pub luck: Arc<Vec<f64>>,
     pub seeds: usize,
     pub(crate) factor_commands: usize,
     pub(crate) factor_peak: f64,
@@ -111,6 +112,7 @@ pub struct Context {
 impl Context {
     pub(crate) fn retained_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
+            + 3 * (std::mem::size_of::<Vec<usize>>() + 2 * std::mem::size_of::<usize>())
             + self.judgement.capacity() * std::mem::size_of::<usize>()
             + (self.gk.capacity() + self.up.capacity() + self.luck.capacity()) * 8
             + self.draws.capacity() * std::mem::size_of::<Arc<Context>>();
@@ -792,7 +794,7 @@ fn sampled_context(
         judgement: last.judgement.clone(),
         gk: last.gk.clone(),
         up: average(|draw| &draw.up),
-        luck: average(|draw| &draw.luck),
+        luck: Arc::new(average(|draw| &draw.luck)),
         factor_commands: draws
             .iter()
             .map(|draw| draw.factor_commands)
@@ -907,11 +909,23 @@ impl RushSupportPlan {
         })
     }
     pub(crate) fn apply(&self, master: &Master, chart: &Chart, base: &Context) -> Option<Context> {
+        let params = chart.params();
+        let mut calculator = Calculator::new(
+            &master.live,
+            params.power,
+            params.level,
+            params.converted,
+            params.assist,
+        );
+        calculator.factors_only = true;
+        let mut score = Incremental::new(calculator, params.music_length);
+        self.apply_with_score(chart, base, &mut score)
+    }
+
+    fn apply_with_score(&self, chart: &Chart, base: &Context, score: &mut Incremental<'_>) -> Option<Context> {
         if !base.draws.is_empty() {
-            let draws = base
-                .draws
-                .iter()
-                .map(|draw| self.apply(master, chart, draw).map(Arc::new))
+            let draws = base.draws.iter()
+                .map(|draw| self.apply_with_score(chart, draw, score).map(Arc::new))
                 .collect::<Option<Vec<_>>>()?;
             let mut result = base.clone();
             result.up = (0..chart.notes.len())
@@ -933,16 +947,7 @@ impl RushSupportPlan {
             return None;
         }
         let trace = base.rush_trace.as_ref()?;
-        let params = chart.params();
-        let mut calculator = Calculator::new(
-            &master.live,
-            params.power,
-            params.level,
-            params.converted,
-            params.assist,
-        );
-        calculator.factors_only = true;
-        let mut score = Incremental::new(calculator, params.music_length);
+        score.reset_factor_observations();
         let combo = core::Combo::default();
         for command in trace {
             match command {
@@ -989,11 +994,11 @@ impl RushSupportPlan {
             let i = chart.score_note_index(*id)?;
             result.up[i] = base.luck[i] * observation.note;
         }
-        let commands = score.note_factor_commands();
-        result.factor_commands = commands.len();
+        result.factor_commands = 0;
         result.factor_peak = 0.0;
         let mut prefix = 1.0;
-        for &(_, mill) in &commands {
+        for (_, _, mill) in score.note_factor_commands_with_owner() {
+            result.factor_commands += 1;
             prefix += f(f(mill as f64) / 100000.0);
             result.factor_peak = result.factor_peak.max(prefix.abs());
         }
@@ -1159,7 +1164,7 @@ pub(crate) fn converter_context(master: &Master, view: &Master, chart: &Chart, d
     let n = chart.notes.len();
     Ok(Some(Context { life: whole.then(|| Arc::new(vec![master.live.life_base as i32; n])),
         live_life: whole.then(|| Arc::new(vec![master.live.life_base as i32; chart.full.events.len()])),
-        judgement, gk: vec![1.0; n], up: vec![1.0; n], luck: vec![1.0; n], factor_commands: 0,
+        judgement: Arc::new(judgement), gk: Arc::new(vec![1.0; n]), up: vec![1.0; n], luck: Arc::new(vec![1.0; n]), factor_commands: 0,
         factor_peak: 0.0, rush_changes: 0, rush_trace: None, seeds: 1, draws: Vec::new(), nominal: None }))
 }
 
@@ -1317,10 +1322,10 @@ fn context_fixed_observed<'a>(
         Context {
             life:life.map(Arc::new),
             live_life:live_life.map(Arc::new),
-            judgement,
-            gk,
+            judgement: Arc::new(judgement),
+            gk: Arc::new(gk),
             up,
-            luck,
+            luck: Arc::new(luck),
             factor_commands,
             factor_peak,
             rush_changes,
@@ -1481,10 +1486,10 @@ fn expected(master: &Master, chart: &mut Chart, deck: &[Performer]) -> Result<Co
     Ok(Context {
         life: None,
         live_life: None,
-        judgement,
-        gk,
+        judgement: Arc::new(judgement),
+        gk: Arc::new(gk),
         up,
-        luck,
+        luck: Arc::new(luck),
         seeds: 0,
         factor_commands: 0,
         factor_peak: 0.0,
@@ -2253,7 +2258,7 @@ fn score_orders_selected(
         judge_frac: chart.judge_frac, converted_count: chart.full.converted as usize,
         difficulty_factor: chart.difficulty_factor, adjustment: master.live.adjustment,
         skill_times: event_times.clone(), life_base: master.live.life_base, life_onus: master.live.life_onus,
-        damage: *damage, power, slots: slots.to_vec(), judgements: Some(ctx.judgement.clone()), assist: 1.0, luck_percent: 100.0,
+        damage: *damage, power, slots: slots.to_vec(), judgements: Some(ctx.judgement.to_vec()), assist: 1.0, luck_percent: 100.0,
     });
     for &order_index in &plan.representatives {
         if selected.is_some_and(|orders| !orders.iter().any(|&order|plan.sources[order]==order_index)) {
@@ -2310,7 +2315,7 @@ fn score_orders_selected(
             convert_left: 0.0,
             next_expiry: i64::MAX,
         };
-        let mut converted = ordinary.as_ref().map_or_else(|| ctx.judgement.clone(), |input|
+        let mut converted = ordinary.as_ref().map_or_else(|| ctx.judgement.to_vec(), |input|
             live::converted_judgements(input, order, &ctx.judgement));
         let mut cumulative = ordinary.as_ref().map_or_else(Vec::new, |input|
             live::cumulative_note_commands(input, order, &converted)).into_iter().peekable();

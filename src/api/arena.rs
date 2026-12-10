@@ -253,7 +253,7 @@ impl Engine {
         prepared: &mut Prepared,
         started: f64,
         now: &dyn Fn() -> f64,
-        proof: Option<&mut gekiso_objective::SharedProof>,
+        reference_proof: Option<&mut gekiso_objective::SharedProof>,
     ) -> Result<Value, String> {
         let _slots = crate::objectives::slot_table_scope();
         let request = &input["request"];
@@ -279,7 +279,7 @@ impl Engine {
                 master::int(&request["shard"]["count"]) as usize,
             )
         });
-        let single = proof.is_some() && songs.len() == 1 && request["aggregation"] != "mean";
+        let single = reference_proof.is_some() && songs.len() == 1 && request["aggregation"] != "mean";
         let song = if single { songs[0].clone() } else { Value::Null };
         let encode = |hit: &search::Hit| {
             let mut value = arena_hit(hit, songs, compiled, &cards.members, &cards.snaps);
@@ -339,7 +339,8 @@ impl Engine {
             floor,
             on_candidate: Some(&mut publish),
             sections: None,
-            proof,
+            section_reference: reference_proof.is_some(),
+            proof: reference_proof,
         })?;
         let hits: Vec<_> = output
             .hits

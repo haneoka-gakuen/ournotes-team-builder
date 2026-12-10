@@ -2756,6 +2756,8 @@ struct RewardDual {
     mu: f64,
 }
 type DualOffers = Vec<Vec<Option<[f64; 5]>>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScoreRows { Fixed, MeanPrices, AllPrices }
 type PowerFrontiers = Vec<[Vec<(f64, f64)>; 6]>;
 type PricingFrontiers = Vec<Vec<Option<[Vec<i32>; 5]>>>;
 type JointRewardOffers = [[Vec<(usize, f64, f64, f64)>; 5]; 5];
@@ -2944,6 +2946,7 @@ pub(crate) struct DeterministicBound {
     option_means: Vec<[f64; 6]>,
     option_converters: Vec<bool>,
     score_frontiers: Vec<PowerFrontiers>,
+    mean_prices_only: Vec<bool>,
     pricing_frontiers: PricingFrontiers,
     sparse_matrix: [Vec<(usize, f64)>; 5],
     snapshot_power: Arc<Vec<f64>>,
@@ -4997,6 +5000,7 @@ impl DeterministicBound {
             option_means: vec![[0.0; 6]; members.len()],
             option_converters: vec![false; members.len()],
             score_frontiers: vec![Vec::new(); members.len()],
+            mean_prices_only: vec![false; members.len()],
             pricing_frontiers: vec![vec![None; capacity + 1]; members.len()],
             sparse_matrix: std::array::from_fn(|_| Vec::new()),
             snapshot_power: Arc::new(Vec::new()),
@@ -5437,10 +5441,14 @@ impl DeterministicBound {
         true
     }
     pub(crate) fn prepare_score_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
-        self.prepare_score_rows(members, options, true);
+        self.prepare_score_rows(members, options, ScoreRows::AllPrices);
     }
-    pub(crate) fn ensure_assignment_prices(&mut self, members: &[usize]) -> bool {
-        if members.iter().all(|&member| !self.score_frontiers[member].is_empty()) {
+    pub(crate) fn prepare_mean_prices(&mut self, members: &[usize], options: &[Vec<i32>]) {
+        self.prepare_score_rows(members, options, ScoreRows::MeanPrices);
+    }
+    pub(crate) fn ensure_assignment_prices(&mut self, members: &[usize], mean_only: bool) -> bool {
+        if members.iter().all(|&member| !self.score_frontiers[member].is_empty()
+            && (mean_only || !self.mean_prices_only[member])) {
             return true;
         }
         let Some(options) = members.iter().map(|&member| self.option_cache[member].clone())
@@ -5448,7 +5456,8 @@ impl DeterministicBound {
         else {
             return false;
         };
-        self.prepare_score_assignment(members, &options);
+        if mean_only { self.prepare_mean_prices(members, &options); }
+        else { self.prepare_score_assignment(members, &options); }
         true
     }
     fn window_coefficients(&mut self) -> Option<&[f64]> {
@@ -5595,9 +5604,10 @@ impl DeterministicBound {
         members: &[usize],
         options: &[Vec<i32>],
     ) {
-        self.prepare_score_rows(members, options, false);
+        self.prepare_score_rows(members, options, ScoreRows::Fixed);
     }
-    fn prepare_score_rows(&mut self, members: &[usize], options: &[Vec<i32>], price: bool) {
+    fn prepare_score_rows(&mut self, members: &[usize], options: &[Vec<i32>], mode: ScoreRows) {
+        let price = mode != ScoreRows::Fixed;
         self.window_score_bound = None;
         self.joint_scores = None;
         self.joint_rewards = None;
@@ -5620,7 +5630,7 @@ impl DeterministicBound {
                 self.option_cache[member] = Some(row.options.clone());
                 self.score_frontiers[member].clear();
             } else if self.option_cache[member].as_ref() != Some(&options[slot])
-                || price && self.score_frontiers[member].is_empty()
+                || price && (self.score_frontiers[member].is_empty() || mode == ScoreRows::AllPrices && self.mean_prices_only[member])
             {
                 let mut rows = [[0.0_f64; 5]; 6];
                 let mut means = [0.0_f64; 6];
@@ -5641,7 +5651,7 @@ impl DeterministicBound {
                         means[c] = means[c].max(up(self.shared_means[profile]));
                         for (event, value) in row.iter_mut().enumerate() {
                             *value = value.max(values[event]);
-                            if price {
+                            if mode == ScoreRows::AllPrices {
                                 let power = self.snapshot_power[member * self.width
                                     + if snap < 0 {
                                         self.width - 1
@@ -5659,7 +5669,7 @@ impl DeterministicBound {
                                     snap as usize
                                 }];
                             frontiers[c][5]
-                                .push((power, up(values.into_iter().fold(0.0, add) / 5.0)));
+                                .push((power, up(self.shared_means[profile])));
                         }
                     }
                 }
@@ -5679,6 +5689,7 @@ impl DeterministicBound {
                     }
                 }
                 if price {
+                    self.mean_prices_only[member] = mode == ScoreRows::MeanPrices;
                     self.score_frontiers[member] = frontiers;
                 } else {
                     self.score_frontiers[member].clear();

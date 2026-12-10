@@ -41,6 +41,8 @@ pub struct JointTarget {
     pub product: f64,
 }
 pub trait Objective {
+    /// Fixed physical slots can score differently even after all activation orders are averaged.
+    fn physical_positions(&self) -> bool { false }
     fn prefer_leader(&self, leader: usize) -> f64 { self.prefer_member(leader) }
     fn retain_budget_bound(&self) -> bool { true }
     fn has_team_filter(&self) -> bool {
@@ -2324,11 +2326,19 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 return Ok(());
             }
 
-            let team: Vec<_> = std::iter::once(m.leader)
-                .chain(m.chosen.iter().copied())
-                .collect();
-            if self.input.owns.is_none_or(|owns| owns(&team)) {
-                self.assign(team)?;
+            if self.input.objective.physical_positions() {
+                for order in crate::live::orders().iter().filter(|order| order[0] == 0) {
+                    if self.timed_out || self.expired() {
+                        self.interrupt_evaluation();
+                        break;
+                    }
+                    let team = order.map(|slot| selected[slot]);
+                    if self.input.owns.is_none_or(|owns| owns(&team)) {
+                        self.assign(team.to_vec())?;
+                    }
+                }
+            } else if self.input.owns.is_none_or(|owns| owns(&selected)) {
+                self.assign(selected.to_vec())?;
             }
             return Ok(());
         }

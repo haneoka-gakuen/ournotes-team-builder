@@ -592,10 +592,10 @@ pub(super) fn just_context(master: &Master, chart: &Chart, deck: &[Performer]) -
     let context = Context {
         life: Some(Arc::new(lives)),
         live_life: Some(Arc::new(event_life)),
-        judgement,
-        gk: vec![1.0; n],
+        judgement: Arc::new(judgement),
+        gk: Arc::new(vec![1.0; n]),
         up: vec![1.0; n],
-        luck: vec![1.0; n],
+        luck: Arc::new(vec![1.0; n]),
         seeds: 1,
         factor_commands: 0,
         factor_peak: 0.0,
@@ -1091,6 +1091,194 @@ pub(super) fn seed_actor(master: &Master, chart: &Chart, actor: &Performer) -> b
         .flat_map(|(skill, level)| skill.effects.iter().filter(move |row| row.level == level))
         .all(|row| independent_row(master, row))
 }
+/// A fixed-leader permutation only relabels owners if the sole JUST control
+/// program is independent of activation order and ordinary owners never emit
+/// score commands at the same time. Same-time float32 factor sums are ordered
+/// by physical owner, so deterministic skills alone do not establish this.
+pub(crate) fn locked_just_positions_equivalent(
+    master: &Master,
+    chart: &Chart,
+    deck: &[Performer],
+) -> bool {
+    if chart.luck
+        || chart.setup.missions.as_slice() != [3, 3, 3]
+        || chart.accuracy.just != 1.0
+        || chart.accuracy.great != 0.0
+        || chart.accuracy.miss_every != 0
+        || deck.iter().any(|actor| actor.mission_only.is_some())
+    {
+        return false;
+    }
+
+    let group_is = |group, kinds: &[i32]| {
+        group == 0 || master.condition_sets.get(&group).is_some_and(|sets| {
+            sets.iter().flatten().all(|id| {
+                master.conditions.get(id).is_some_and(|condition| kinds.contains(&condition.kind))
+            })
+        })
+    };
+    let mut control_owners = 0;
+    let mut longest: f64 = 0.0;
+    for actor in deck {
+        let mut duration: f64 = 0.0;
+        if let Some((id, level)) = actor.live_skill {
+            let Some(rows) = master.live_skills.get(&id) else { return false; };
+            for row in rows.iter().filter(|row| row.level == level) {
+                if !matches!(row.kind, 2000 | 2004)
+                    || row.cumulative_id != 0
+                    || row.trigger_group != 0
+                    || row.reset_group != 0
+                    || !group_is(row.condition_group, &[1020, 2000, 2001, 5000])
+                    || !group_is(row.release_group, &[1020])
+                    || !(0.0 < f(row.seconds) && row.seconds <= 60.0)
+                {
+                    return false;
+                }
+                duration = duration.max(f(f(row.seconds) * 1000.0));
+            }
+        }
+        for &(id, level) in &actor.support_skills {
+            let Some(rows) = master.support_skills.get(&id) else { return false; };
+            for row in rows.iter().filter(|row| row.level == level) {
+                if row.kind != 15000
+                    || row.trigger_type != crate::full::effects::ONE_SHOT
+                    || row.cumulative_id != 0
+                    || row.execute_limit != 0
+                    || row.reset_group != 0
+                    || row.release_group != 0
+                    || row.seconds != 0.0
+                    || !(0..=60_000).contains(&row.value)
+                    || !master.condition_sets.get(&row.trigger_group).is_some_and(|sets| {
+                        matches!(sets.as_slice(), [set] if matches!(set.as_slice(), [id]
+                            if master.conditions.get(id).is_some_and(|condition|
+                                condition.positive && condition.kind == 4010)))
+                    })
+                {
+                    return false;
+                }
+                match crate::rewards::static_gk_group(master, row.condition_group, actor) {
+                    // All extensions are added to the owner's only activation.
+                    Some(true) => duration += f64::from(row.value),
+                    Some(false) => {}
+                    None => return false,
+                }
+            }
+        }
+        // The factored replay already distinguishes ordinary score and
+        // owner-local extensions from skills that change the control stream.
+        if duration >= 1_000_000.0 || ordinary(master, actor) != Some((false, false)) {
+            return false;
+        }
+        longest = longest.max(duration);
+
+        let Some((id, level)) = actor.gekisou_skill else { continue; };
+        let programs = std::iter::once(master.gekiso_skills.get(&id).map(|skill| (skill, level)))
+            .chain(actor.gekisou_support_skills.iter()
+                .map(|&(id, level)| master.gekiso_support_skills.get(&id).map(|skill| (skill, level))));
+        let Some(programs) = programs.collect::<Option<Vec<_>>>() else { return false; };
+        let mut controls = programs.into_iter().filter(|(skill, _)| matches!(skill.mission_type, 3 | 4))
+            .flat_map(|(skill, level)| skill.effects.iter().filter(move |row| row.level == level))
+            .peekable();
+        control_owners += usize::from(controls.peek().is_some());
+        if control_owners > 1 || controls.any(|row| {
+            row.kind != 13000
+                || !(0..i32::MAX / 100).contains(&row.id)
+                || row.cumulative_id != 0
+                || !group_is(row.condition_group, &[2000, 2001, 5000])
+                || !group_is(row.trigger_group, &[7010])
+                || !group_is(row.release_group, &[7013])
+                || !group_is(row.reset_group, &[7013])
+                || !independent_row(master, row)
+        }) {
+            return false;
+        }
+    }
+
+    let mut events = chart.full.events.clone();
+    events.sort_unstable_by_key(|&(slot, _)| slot);
+    if !events.iter().map(|&(slot, _)| slot).eq(0..deck.len())
+        || events.iter().any(|&(_, time)| !(0..chart.music_length).contains(&time))
+    {
+        return false;
+    }
+    let frame_gap = chart.play.frames.windows(2)
+        .map(|pair| i64::from(pair[1].time_ms) - i64::from(pair[0].time_ms))
+        .max().unwrap_or(0);
+    // Account for the frames that deliver and end an activation, and bound
+    // both directions of a judgement release's note-time override.
+    let separation = longest.ceil() + 2.0 * (frame_gap as f64 + f64::from(chart.delivery_radius_ms)) + 1.0;
+    events.sort_unstable_by_key(|&(_, time)| time);
+    events.windows(2).all(|pair| (i64::from(pair[1].1) - i64::from(pair[0].1)) as f64 > separation)
+}
+#[cfg(test)]
+mod locked_just_tests {
+    use super::*;
+
+    #[test]
+    fn locked_just_positions_require_separate_ordinary_events_and_one_control_owner() {
+        let master = crate::master::compile(&serde_json::json!({
+            "skills": {
+                "live": {"1": {"effects": [[1, 1, null, 0, 0, 2000, 7000, 6, 0, 0, 3, 0, [], 0, 0]]}},
+                "support": {"1": {"effects": [[1, 1, 1, 0, 0, 15000, 4000, 0, 1, 2, 0, 0, [], 0, 0]]}},
+                "gekiso": {"1": {"gekisouMissionType": 3, "effects": [[1, 1, 1, 0, 0, 13000, 4, 40, 0, 0, 0, 0, [], 0, 0]]}}
+            },
+            "skillReference": {
+                "conditionSets": [
+                    {"group": 1, "conditionIds": [1]},
+                    {"group": 2, "conditionIds": [2]},
+                    {"group": 3, "conditionIds": [3]}
+                ],
+                "conditions": [
+                    {"id": 1, "conditionType": 5000, "isPositive": true, "conditionTargetIDs": [1]},
+                    {"id": 2, "conditionType": 4010, "isPositive": true},
+                    {"id": 3, "conditionType": 1020, "isPositive": true, "conditionTargetIDs": [2]}
+                ],
+                "targets": [{"id": 1, "bandId": 1}, {"id": 2, "judgement": 4}]
+            }
+        })).unwrap();
+        let full = play::Chart {
+            notes: Vec::new(),
+            events: (0..5).map(|index| (index, 12_000 * (index as i32 + 1))).collect(),
+            fevers: vec![(1_000, 5_000), (13_000, 17_000), (25_000, 29_000)],
+            converted: 0,
+            last_timing: 62_000,
+            level: 5.0,
+        };
+        let mut chart = Chart::from_full(
+            &master, full, vec![3, 3, 3], Accuracy::default(), vec![1, 1, 1],
+        ).unwrap();
+        let mut deck = vec![Performer {
+            live_skill: Some((1, 1)),
+            ..Performer::default()
+        }; 5];
+        deck[1].band_id = 1;
+        deck[1].support_skills.push((1, 1));
+        deck[1].gekisou_skill = Some((1, 1));
+        assert!(locked_just_positions_equivalent(&master, &chart, &deck));
+
+        chart.full.events[1].1 = 19_000;
+        assert!(!locked_just_positions_equivalent(&master, &chart, &deck));
+        deck[1].band_id = 2;
+        assert!(locked_just_positions_equivalent(&master, &chart, &deck));
+        chart.delivery_radius_ms = 500;
+        assert!(!locked_just_positions_equivalent(&master, &chart, &deck));
+        chart.delivery_radius_ms = 0;
+
+        deck[2].gekisou_skill = Some((1, 1));
+        assert!(!locked_just_positions_equivalent(&master, &chart, &deck));
+        deck[2].gekisou_skill = None;
+        deck[1].gekisou_support_skills.push((2, 1));
+        assert!(!locked_just_positions_equivalent(&master, &chart, &deck));
+        deck[1].gekisou_support_skills.clear();
+
+        chart.setup.missions[2] = 2;
+        assert!(!locked_just_positions_equivalent(&master, &chart, &deck));
+        chart.setup.missions[2] = 3;
+        chart.accuracy.miss_every = 12;
+        assert!(!locked_just_positions_equivalent(&master, &chart, &deck));
+    }
+}
+
 fn score_phase_safe(master: &Master, chart: &Chart, deck: &[Performer]) -> bool {
     let channel = |kind| match kind {
         2000 | 2001 | 2005 => Some(0),
@@ -2295,12 +2483,20 @@ pub(super) fn scores_observed(
 pub(super) fn score_distribution(
     master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32], power: i32, keep_ranges: bool,
 ) -> Result<Option<std::collections::BTreeMap<[i32; 4], usize>>, String> {
+    Ok(scored_distribution(master, chart, deck, seeds, power, keep_ranges)?
+        .map(|(_, counts)| counts))
+}
+
+type ScoreCounts = std::collections::BTreeMap<[i32; 4], usize>;
+pub(crate) fn scored_distribution(
+    master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32], power: i32, keep_ranges: bool,
+) -> Result<Option<(ReplayedScores, ScoreCounts)>, String> {
     let Some(ordinary) = scoring_profiles(master, chart, deck, seeds)? else { return Ok(None); };
     let classes = control_classes(master, chart, deck, &ordinary);
     let (control, ordinary_master) = views(master, chart);
     let mut counts = std::collections::BTreeMap::new();
     Ok(settle_profiles(master, chart, deck, seeds, power, None, Some((&mut counts, keep_ranges)),
-        ordinary, classes, control, ordinary_master)?.map(|_| counts))
+        ordinary, classes, control, ordinary_master)?.map(|scores| (scores, counts)))
 }
 
 fn scoring_profiles(master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32]) -> Result<Option<Vec<(bool, bool)>>, String> {
@@ -2524,6 +2720,10 @@ fn settle_profiles(
         }
         let score_prefix = if share_group_score { &mut group_score_prefix } else { &mut sample_prefix };
         for draw in draws {
+            if score_distribution.is_some() {
+                // A reference distribution has no streaming score callback.
+                let _ = crate::clock::milliseconds();
+            }
             if generation != crate::cancellation_generation() {
                 return Err("cancelled".into());
             }
