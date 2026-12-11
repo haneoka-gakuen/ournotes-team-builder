@@ -72,14 +72,18 @@ fn at_level(rows: Option<&Vec<SkillEffect>>, level: i32) -> impl Iterator<Item =
 }
 
 /// A conversion on any teammate can make a LIFE guard relevant to an all-PERFECT play.
-pub(crate) fn can_damage_perfect(master: &Master, snap: &Snap, members: &[&Member]) -> bool {
+pub(crate) fn can_damage_perfect<'a>(
+    master: &Master,
+    snap: &Snap,
+    wearers: impl Iterator<Item = &'a Member> + Clone,
+) -> bool {
     snap.card.support_skills.iter().zip(snap.skill_levels).any(|(&id, level)| {
         id != 0 && at_level(master.support_skills.get(&id), level).any(|row| {
             row.kind == 12006
                 && (1..=6).contains(&row.value)
                 && master.live.damage[row.value as usize] != 0.0
                 && judgements(master, &row.targets).contains(&5)
-                && members.iter().any(|member| {
+                && wearers.clone().any(|member| {
                     [row.condition_group, row.trigger_group].into_iter().all(|group_id| {
                         !matches!(group(master, group_id, member), Some((false, _)))
                     })
