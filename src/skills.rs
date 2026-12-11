@@ -111,6 +111,25 @@ pub fn resolve(
     snap: Option<&Snap>,
     unsupported: &mut Vec<String>,
 ) -> Slot {
+    resolve_impl(master, member, snap, unsupported, false)
+}
+
+pub(crate) fn resolve_for_ordinary_ap_validation(
+    master: &Master,
+    member: &Member,
+    snap: Option<&Snap>,
+    unsupported: &mut Vec<String>,
+) -> Slot {
+    resolve_impl(master, member, snap, unsupported, true)
+}
+
+fn resolve_impl(
+    master: &Master,
+    member: &Member,
+    snap: Option<&Snap>,
+    unsupported: &mut Vec<String>,
+    ordinary_ap: bool,
+) -> Slot {
     let mut effects = Vec::new();
     for row in at_level(
         master.live_skills.get(&member.card.live_skill_id),
@@ -168,6 +187,11 @@ pub fn resolve(
                 continue;
             }
             for row in at_level(master.support_skills.get(&id), snap.skill_levels[slot]) {
+                // The ordinary AP projection has zero damage. A LIFE guard
+                // cannot affect it, regardless of its activation conditions.
+                if ordinary_ap && row.kind == 3003 {
+                    continue;
+                }
                 let enabled = group(master, row.condition_group, member);
                 let trigger = group(master, row.trigger_group, member);
                 let (Some((enabled, _)), Some((triggered, _))) = (enabled, trigger) else {
