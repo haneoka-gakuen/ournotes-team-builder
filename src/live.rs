@@ -518,12 +518,12 @@ pub fn score_timed(input: &Input, frames: &[Vec<i32>], best: bool) -> Result<Sco
         for domain in &mut sorted { domain.sort_unstable(); domain.dedup(); }
         sorted.as_slice()
     } else { frames };
-    Ok(summarize(input.power, timed_scores(input, frames, best, None, (None, None), None, None)?))
+    Ok(summarize(input.power, timed_scores(input.into(), frames, best, None, (None, None), None, None)?))
 }
 pub fn score_reachable(input: &Input, timing: &crate::input_timing::InputTiming, best: bool) -> Result<Scores, String> {
     validate(input)?;
     let input = &*input.with_conversion_grades();
-    Ok(summarize(input.power, timed_scores(input, &timing.frames, best, Some(timing), (None, None), None, None)?))
+    Ok(summarize(input.power, timed_scores(input.into(), &timing.frames, best, Some(timing), (None, None), None, None)?))
 }
 fn closest_frame(domain: &[i32], wanted: i32) -> i32 {
     match domain.binary_search(&wanted) {
@@ -536,8 +536,30 @@ fn closest_frame(domain: &[i32], wanted: i32) -> i32 {
         }
     }
 }
-fn timed_scores(input: &Input, frames: &[Vec<i32>], best: bool, timing: Option<&crate::input_timing::InputTiming>, selection: (Option<usize>, Option<&[bool; 120]>), cutoffs: Option<(&[f64], &[f64])>, mut shared_ap: Option<&mut ApScorer<'_>>) -> Result<Vec<f64>, String> {
+/// Chart-time state shared by every candidate delivery for one render phase.
+#[derive(Clone, Copy)]
+struct TimingInput<'a> {
+    input: &'a Input,
+    replay_life: Option<&'a Lives>,
+}
+
+impl<'a> From<&'a Input> for TimingInput<'a> {
+    fn from(input: &'a Input) -> Self {
+        Self { input, replay_life: None }
+    }
+}
+
+impl<'a> TimingInput<'a> {
+    fn played(self) -> Option<PlayScorer<'a>> {
+        let mut scorer = PlayScorer::new(self.input, self.input.judgements.as_deref()?);
+        scorer.replay_life = self.replay_life;
+        Some(scorer)
+    }
+}
+
+fn timed_scores(context: TimingInput<'_>, frames: &[Vec<i32>], best: bool, timing: Option<&crate::input_timing::InputTiming>, selection: (Option<usize>, Option<&[bool; 120]>), cutoffs: Option<(&[f64], &[f64])>, mut shared_ap: Option<&mut ApScorer<'_>>) -> Result<Vec<f64>, String> {
     use crate::input_timing::check_deadline;
+    let input = context.input;
     const CHUNK: usize = 128;
     const CLOCK_BATCH: usize = 4 * CHUNK;
     // An order and its frame-domain scans share an allowance. Many relaxed
@@ -638,7 +660,7 @@ fn timed_scores(input: &Input, frames: &[Vec<i32>], best: bool, timing: Option<&
     let n = input.times.len();
     let mut schedules = HashMap::<Vec<i64>, Vec<Delivery>>::new();
     let mut ap = (input.judgements.is_none() && shared_ap.is_none()).then(|| ApScorer::new(input));
-    let mut played = input.judgements.as_ref().map(|grades| PlayScorer::new(input, grades));
+    let mut played = context.played();
     let mut scores = vec![0.0; 120];
     let trends: Vec<Vec<_>> = input.slots.iter().map(|slot| slot.cumulative.iter().map(|factor| {
         let values: Vec<_> = (0..=n).map(|count| factor.mill(count as i32)).collect();
@@ -1847,6 +1869,7 @@ struct PlayScorer<'a> {
     trajectories: Vec<(Vec<usize>, Vec<f64>, Option<LifeProgram>)>,
     trajectory_ids: HashMap<[usize; 5], usize>,
     grade_buckets: HashMap<u64, Vec<usize>>,
+    replay_life: Option<&'a Lives>,
     life_cache: HashMap<([i32; 5], usize), (Lives, usize)>,
     ranges: PlayedRangeCache,
     cumulative_cache: rustc_hash::FxHashMap<(usize, usize, usize), Vec<Command>>,
@@ -1970,6 +1993,7 @@ impl<'a> PlayScorer<'a> {
             trajectories: Vec::new(),
             trajectory_ids: HashMap::new(),
             grade_buckets: HashMap::new(),
+            replay_life: None,
             life_cache: HashMap::new(),
             ranges: rustc_hash::FxHashMap::default(),
             cumulative_cache: rustc_hash::FxHashMap::default(),
@@ -2009,7 +2033,7 @@ impl<'a> PlayScorer<'a> {
             pending = if grade <= 2 { 0 } else { pending + 1 };
         }
         let index = self.trajectories.len();
-        let life = LifeProgram::new(self.input, &converted);
+        let life = self.replay_life.is_none().then(|| LifeProgram::new(self.input, &converted)).flatten();
         self.trajectories.push((converted, combos, life));
         self.trajectory_ids.insert(key, index);
         self.grade_buckets.entry(hash).or_default().push(index);
@@ -2026,23 +2050,28 @@ impl<'a> PlayScorer<'a> {
         let n = input.times.len();
         let recoveries = order.map(|slot| input.slots.get(slot).map(|s| s.recovery).unwrap_or(0));
         let (converted, combos, life_program) = &self.trajectories[trajectory];
-        let fallback_life_id = n + 1 + self.life_cache.len();
-        let (lives, life_id) = self
-            .life_cache
-            .entry((recoveries, trajectory))
-            .or_insert_with(|| {
-                let lives = life_program
-                    .as_ref()
-                    .and_then(|program| program.play(input, recoveries))
-                    .unwrap_or_else(|| lives(input, converted, order, &input.slots));
-                let first = lives.note.iter().position(|life| *life <= 0.0).unwrap_or(n);
-                let id = if lives.note[first..].iter().all(|life| *life <= 0.0) {
-                    first
-                } else {
-                    fallback_life_id
-                };
-                (lives, id)
-            });
+        let (lives, life_id) = if let Some(life) = self.replay_life {
+            (life, 0)
+        } else {
+            let fallback_life_id = n + 1 + self.life_cache.len();
+            let (life, id) = self
+                .life_cache
+                .entry((recoveries, trajectory))
+                .or_insert_with(|| {
+                    let lives = life_program
+                        .as_ref()
+                        .and_then(|program| program.play(input, recoveries))
+                        .unwrap_or_else(|| lives(input, converted, order, &input.slots));
+                    let first = lives.note.iter().position(|life| *life <= 0.0).unwrap_or(n);
+                    let id = if lives.note[first..].iter().all(|life| *life <= 0.0) {
+                        first
+                    } else {
+                        fallback_life_id
+                    };
+                    (lives, id)
+                });
+            (&*life, *id)
+        };
         let mut factors = Factors {
             general: f(1.0),
             channel: [0.0; 7],
@@ -2199,7 +2228,7 @@ impl<'a> PlayScorer<'a> {
                 });
                 *self
                     .ranges
-                    .entry((trajectory, *life_id, state, i, next))
+                    .entry((trajectory, life_id, state, i, next))
                     .or_insert_with(sum)
             } else {
                 sum()
@@ -2579,27 +2608,29 @@ pub fn timing_with_inputs(input: &Input, order_index: usize, before_ms: &[i32], 
     Some(Timing { score, plan_base_score: score, frame_origin_ms: input.clock.origin_ms(), best, guide_available: true, plan_is_optimal: false, advance_ms, windows })
 }
 
-fn selected_score(input: &Input, order: usize, frames: &[i32]) -> f64 {
+fn selected_score(context: TimingInput<'_>, order: usize, frames: &[i32]) -> f64 {
     let delivery = Delivery::from_frames(frames);
-    match &input.judgements {
-        Some(grades) => PlayScorer::new(input, grades).order(&orders()[order], Some(&delivery)),
-        None => ApScorer::new(input).order(&orders()[order], Some(&delivery)),
+    match context.played() {
+        Some(mut scorer) => scorer.order(&orders()[order], Some(&delivery)),
+        None => ApScorer::new(context.input).order(&orders()[order], Some(&delivery)),
     }
 }
 
-fn timing_witness(input: &Input, order: usize, timing: &crate::input_timing::InputTiming, value: f64) -> Result<Arc<[i32]>, String> {
-    timing.witnesses_shared().into_iter().filter(|frames| selected_score(input, order, frames) == value)
+fn timing_witness(context: TimingInput<'_>, order: usize, timing: &crate::input_timing::InputTiming, value: f64) -> Result<Arc<[i32]>, String> {
+    let input = context.input;
+    timing.witnesses_shared().into_iter().filter(|frames| selected_score(context, order, frames) == value)
         .min_by_key(|frames| frames.iter().zip(&input.times).filter(|&(frame, time)| *frame != input.frame_time(*time)).count())
         .ok_or_else(|| "missing optimal timing witness".into())
 }
 
-fn optimal_timing(input: &Input, order: usize, timing: &crate::input_timing::InputTiming, frames: &[i32], best: f64, score: f64) -> Result<Timing, String> {
+fn optimal_timing(context: TimingInput<'_>, order: usize, timing: &crate::input_timing::InputTiming, frames: &[i32], best: f64, score: f64) -> Result<Timing, String> {
+    let input = context.input;
     let mut frames = frames.to_vec();
     let mut delivery = Delivery::from_frames(&frames);
     let mut positions = vec![0; frames.len()];
     for (position, &note) in delivery.notes.iter().enumerate() { positions[note] = position; }
     let mut ap = input.judgements.is_none().then(|| ApScorer::new(input));
-    let mut played = input.judgements.as_ref().map(|grades| PlayScorer::new(input, grades));
+    let mut played = context.played();
     for note in 0..frames.len() {
         let nominal = input.frame_time(input.times[note]);
         let previous = frames[note];
@@ -2626,7 +2657,7 @@ fn optimal_timing(input: &Input, order: usize, timing: &crate::input_timing::Inp
             delivery.move_note(note, previous, &mut positions);
         }
     }
-    timing_guide::build(input, order, timing, &frames, best, score)
+    timing_guide::build(context, order, timing, &frames, best, score)
 }
 #[cfg(test)]
 mod delivery_extremes_tests {

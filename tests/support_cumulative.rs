@@ -222,6 +222,66 @@ fn ordinary_team_scores_use_all_equipped_conversion_rows_and_their_triggers() {
 }
 
 #[test]
+fn timing_guide_uses_only_recovery_that_fired_in_the_replay() {
+    use haneoka_team_engine::api::Engine;
+    use serde_json::{json, Value};
+
+    let fixture: Value = serde_json::from_str(include_str!("../examples/gekiso_room/fixture.json")).unwrap();
+    let mut data = fixture["data"].clone();
+    let reference = &mut data["skillReference"];
+    for (group, threshold) in [(92001, 1100), (92002, 2001)] {
+        reference["conditions"].as_array_mut().unwrap().push(json!({
+            "id": group, "conditionType": 2001, "conditionValues": [threshold], "isPositive": true
+        }));
+        reference["conditionSets"].as_array_mut().unwrap().push(json!({"group":group, "conditionIds":[group]}));
+    }
+    reference["cumulativeConditions"].as_array_mut().unwrap().push(json!({
+        "id": 92003, "conditionTargetIDs": [41], "conditionValues": [2],
+        "maxCumulativeCount": 4, "skillCumulativeConditionType": 1000
+    }));
+    data["skills"]["live"]["1"]["effects"] = json!([{
+        "id":92004, "level":1, "skillEffectType":2000, "skillConditionGroup":92001,
+        "activationTimeSecond":10, "effectValue":10000
+    }]);
+    let team = &fixture["teams"][0][0];
+    let mut roster = fixture["players"][0].clone();
+    for member in roster["members"].as_array_mut().unwrap() {
+        *member = json!({"key":member["key"], "cardId":member["cardId"], "level":1, "rank":1, "liveSkillLevel":1});
+    }
+    roster["snaps"] = json!([{"key":"s51", "cardId":51, "level":1, "rank":1}]);
+    roster["memberKeys"] = team["members"].clone();
+    roster["snapKeys"] = team["snaps"].clone();
+    roster["song"] = fixture["song"].clone();
+    roster["order"] = json!([0,1,2,3,4]);
+    roster["timing"] = json!({"player":roster["player"], "play":{}});
+    let times = [121,219,311,432,519,645,761,850];
+    let notes: Vec<_> = times.iter().map(|at| json!({"timeMs":at, "operateType":1, "judgementType":1,
+        "judged":true, "input":{"judgementAreaOffsetType":0,"lane":0.0,"width":6.0,"direction":0,
+        "ease":0,"easeRight":0,"lines":[]}})).collect();
+    let enumeration: Vec<_> = times.iter().map(|at| json!({"timeMs":at, "op":1, "judgementType":1})).collect();
+    let source = json!({"durationMs":1000, "notes":notes, "enumeration":enumeration,
+        "skillTimesMs":[20,80,190,280,470], "feverMs":[]});
+    let input = json!({"request":roster,"charts":[{"song":fixture["song"],"source":source}]});
+    let guide = |recovery: Option<i32>| {
+        let mut data = data.clone();
+        let mut effects = vec![json!({"id":92005,"level":1,"skillEffectType":2001,"skillTriggerType":1,
+            "skillTriggerConditionGroup":53,"activationTimeSecond":0.7,"effectValue":1000,
+            "skillCumulativeConditionID":92003,"maxEffectValue":4000})];
+        if let Some(gate) = recovery {
+            effects.push(json!({"id":92006,"level":1,"skillEffectType":3001,"skillTriggerType":1,
+                "skillConditionGroup":gate,"skillTriggerConditionGroup":53,"effectValue":1000}));
+        }
+        data["skills"]["support"]["11"]["effects"] = json!(effects);
+        let result = Engine::compile(&data).unwrap().timeline(&input).unwrap();
+        ["score","best","worst"].map(|key| result["timing"][key].as_f64().unwrap())
+    };
+    let control = guide(None);
+    assert!(control[1] > control[2]);
+    assert_eq!(guide(Some(92002)), control);
+    assert!(guide(Some(0))[0] > control[0]);
+}
+
+#[test]
 fn cumulative_expiry_does_not_count_a_later_delivery_frame() {
     let mut all = input(vec![slot(vec![climbing(6, 0.499)])], None, 2);
     all.times = vec![101, 498];

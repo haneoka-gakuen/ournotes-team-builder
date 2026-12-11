@@ -71,13 +71,18 @@ fn at_level(rows: Option<&Vec<SkillEffect>>, level: i32) -> impl Iterator<Item =
     rows.into_iter().flatten().filter(move |r| r.level == level)
 }
 
+// The full updater needs a trigger hit to execute a one-shot support effect.
+fn has_conversion_trigger(row: &SkillEffect) -> bool {
+    row.trigger_type != crate::full::effects::ONE_SHOT || row.trigger_group != 0
+}
+
 pub(crate) fn perfect_conversions<'a>(master: &'a Master, snap: &'a Snap)
     -> impl Iterator<Item = &'a SkillEffect> {
     snap.card.support_skills.iter().zip(snap.skill_levels)
         .filter(|(&id, _)| id != 0)
         .flat_map(|(&id, level)| at_level(master.support_skills.get(&id), level))
         .filter(|row| {
-            row.kind == 12006 && (1..=6).contains(&row.value)
+            row.kind == 12006 && has_conversion_trigger(row) && (1..=6).contains(&row.value)
                 && row.value != 5 && judgements(master, &row.targets).contains(&5)
         })
 }
@@ -248,6 +253,9 @@ fn resolve_impl(
                     12006 => {
                         if !(1..=6).contains(&row.value) {
                             unsupported.push(format!("support-conversion:{id}:{}", row.value));
+                            continue;
+                        }
+                        if !has_conversion_trigger(row) {
                             continue;
                         }
                         convert = Some(Conversion {

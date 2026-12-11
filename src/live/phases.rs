@@ -37,16 +37,22 @@ impl PhaseTiming {
                 if only.is_some_and(|selected| index != selected) { continue; }
                 let grades = shifted.judgements.get_or_insert_with(|| vec![5; input.times.len()]);
                 grades.fill(0);
-                replay.order(deck, input.power, order, &play, Some(grades))?;
+                let mut life = super::Lives {
+                    note: vec![input.life_base; grades.len()],
+                    gate: Default::default(),
+                    final_life: input.life_base,
+                };
+                replay.order(deck, input.power, order, &play, Some((grades, &mut life)))?;
                 if grades.contains(&0) { return Err("ordinary-replay-note".into()); }
-                let value = timed_scores(&shifted, &timing.frames, best, Some(&timing),
+                let context = super::TimingInput { input: &shifted, replay_life: Some(&life) };
+                let value = timed_scores(context, &timing.frames, best, Some(&timing),
                     (Some(index), None), None, None)?[index];
                 if if best { value > values[index] } else { value < values[index] } {
                     values[index] = value;
                     if let Some(output) = guide.as_deref_mut() {
-                        let frames = super::timing_witness(&shifted, index, &timing, value)?;
+                        let frames = super::timing_witness(context, index, &timing, value)?;
                         let base = replay.order(deck, input.power, order, &replay.frames(input.clock)?, None)?;
-                        *output = Some(super::optimal_timing(&shifted, index, &timing, &frames, value, base)?);
+                        *output = Some(super::optimal_timing(context, index, &timing, &frames, value, base)?);
                     }
                 }
             }
@@ -59,6 +65,7 @@ impl PhaseTiming {
         &crate::ordinary_replay::Replay, &[crate::full::conditions::Performer],
     )>) -> Result<Scores, String> {
         match replay {
+            Some((replay, deck)) if input.slots.iter().all(|slot| slot.cumulative.is_empty()) => replay.scores(deck, input.power),
             Some((replay, deck)) => Ok(summarize(input.power,
                 self.replay_extremes(input, replay, deck, best, None, None)?)),
             None => self.scores(input, best),
@@ -133,7 +140,7 @@ impl PhaseTiming {
         let plan = plan.ok_or("missing optimal timing inputs")?;
         let mut shifted = input.clone();
         shifted.clock = plan.clock;
-        super::optimal_timing(&shifted, order, &plan.timing, &plan.frames, scores[order], score(input)?.scores[order])
+        super::optimal_timing((&shifted).into(), order, &plan.timing, &plan.frames, scores[order], score(input)?.scores[order])
     }
 
     pub fn scores(&self, input: &Input, best: bool) -> Result<Scores, String> {
@@ -214,7 +221,7 @@ impl PhaseTiming {
                     continue;
                 }
                 let scores = timed_scores(
-                    &shifted,
+                    (&shifted).into(),
                     &frames,
                     best,
                     None,
@@ -267,7 +274,7 @@ impl PhaseTiming {
             shifted.clock = input.clock.with_phase(*phase);
             let timing = self.timing(shifted.clock, *phase)?;
             let scores = timed_scores(
-                &shifted,
+                (&shifted).into(),
                 &timing.frames,
                 best,
                 Some(&timing),
@@ -277,7 +284,7 @@ impl PhaseTiming {
             )?;
             if let (Some(index), Some(plan)) = (only, plan.as_deref_mut()) {
                 if if best { scores[index] > values[index] } else { scores[index] < values[index] } {
-                    let frames = super::timing_witness(&shifted, index, &timing, scores[index])?;
+                    let frames = super::timing_witness((&shifted).into(), index, &timing, scores[index])?;
                     *plan = Some(FramePlan { clock: shifted.clock, timing, frames });
                 }
             }

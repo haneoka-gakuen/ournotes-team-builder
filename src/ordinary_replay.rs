@@ -130,7 +130,7 @@ impl Replay {
         power: i32,
         order: &[usize; 5],
         play: &Play,
-        mut grades: Option<&mut [usize]>,
+        mut trace: Option<(&mut [usize], &mut live::Lives)>,
     ) -> Result<f64, String> {
         let params = Params {
             power,
@@ -151,17 +151,37 @@ impl Replay {
             None,
             (0, false, None),
         )?;
+        if trace.is_some() {
+            model.live_life = Some(Vec::new());
+            model.score.score.replay = Some(Vec::new());
+        }
         for (index, (frame, &dt)) in play.frames.iter().zip(&play.dt).enumerate() {
             if index.is_multiple_of(256) {
                 crate::input_timing::poll(generation)?;
             }
             model.frame(frame.time_ms, &frame.judged, dt)?;
-            if let Some(grades) = grades.as_deref_mut() {
+            if let Some((grades, life)) = &mut trace {
+                for command in model.score.score.replay.as_mut().unwrap().drain(..) {
+                    if let crate::full::score::ReplayCommand::Note(note) = command {
+                        if let Some(index) = self.note_indices[(note.id - 1) as usize] {
+                            life.note[index] = f64::from(note.life);
+                        }
+                    }
+                }
                 for &(id, grade, _) in model.converted_inputs() {
                     let index =
                         self.note_indices[(id - 1) as usize].ok_or("ordinary-replay-note")?;
                     grades[index] = grade as usize;
                 }
+            }
+        }
+        if let Some((_, life)) = trace {
+            life.final_life = f64::from(model.life.current);
+            let gates = model.live_life.unwrap();
+            for &(event, at) in &self.chart.events {
+                let value = gates.iter().find(|&&(time, _)| time == at)
+                    .map_or(life.final_life, |&(_, value)| f64::from(value));
+                life.gate.insert(event, value);
             }
         }
         Ok(f64::from(model.score.score.score))

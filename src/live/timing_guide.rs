@@ -40,10 +40,11 @@ fn reference_frames(
     Ok(reference)
 }
 
-fn score_with_counters(input: &Input, order: &[usize; 5], mut counters: Vec<Command>) -> f64 {
+fn score_with_counters(context: TimingInput<'_>, order: &[usize; 5], mut counters: Vec<Command>) -> f64 {
+    let input = context.input;
     counters.sort_by_key(|c| (c.time, c.owner));
-    if let Some(grades) = &input.judgements {
-        PlayScorer::new(input, grades).order_with_counters(order, None, Some(counters))
+    if let Some(mut scorer) = context.played() {
+        scorer.order_with_counters(order, None, Some(counters))
     } else {
         let mut commands = static_commands(input, order);
         commands.extend(counters);
@@ -55,7 +56,7 @@ fn score_with_counters(input: &Input, order: &[usize; 5], mut counters: Vec<Comm
 /// Switch each changed owner's counter program in turn. Static skills, rounding and all
 /// other counters stay in the scorer, including when two skills cover the same notes.
 fn contributing_windows(
-    input: &Input,
+    context: TimingInput<'_>,
     order: &[usize; 5],
     windows: &[TimingWindow],
     before: &[Vec<Command>],
@@ -86,7 +87,7 @@ fn contributing_windows(
             })
             .cloned()
             .collect();
-        score_with_counters(input, order, commands)
+        score_with_counters(context, order, commands)
     };
     let mut previous = previous_score;
     let mut contributors = Vec::new();
@@ -110,16 +111,17 @@ fn contributing_windows(
 }
 
 pub(super) fn build(
-    input: &Input,
+    context: TimingInput<'_>,
     index: usize,
     timing: &InputTiming,
     winner: &[i32],
     best: f64,
     score: f64,
 ) -> Result<Timing, String> {
+    let input = context.input;
     let order = &orders()[index];
     let reference = reference_frames(input, timing, winner)?;
-    let plan_base_score = selected_score(input, index, &reference);
+    let plan_base_score = selected_score(context, index, &reference);
     let mut frames = winner.to_vec();
     // Two linked notes can be dispensable together even if neither can move back alone.
     let mut start = 0;
@@ -130,7 +132,7 @@ pub(super) fn build(
         {
             check_deadline()?;
             frames[start..end].copy_from_slice(&reference[start..end]);
-            if selected_score(input, index, &frames) != best || timing.conflict(&frames)?.is_some()
+            if selected_score(context, index, &frames) != best || timing.conflict(&frames)?.is_some()
             {
                 frames[start..end].copy_from_slice(&winner[start..end]);
             }
@@ -138,7 +140,7 @@ pub(super) fn build(
         start = end;
     }
     let final_inputs = timing.plan(&frames)?;
-    if selected_score(input, index, &frames) != best {
+    if selected_score(context, index, &frames) != best {
         return Err("optimal timing score mismatch".into());
     }
     let base_inputs = if reference == frames {
@@ -203,7 +205,7 @@ pub(super) fn build(
         for &i in chord {
             current[i] = frames[i];
         }
-        let value = selected_score(input, index, &current);
+        let value = selected_score(context, index, &current);
         if value <= previous_score {
             continue;
         }
@@ -225,7 +227,7 @@ pub(super) fn build(
         }
         let after = programs(&current);
         let sources = contributing_windows(
-            input,
+            context,
             order,
             &windows,
             &previous_programs,
