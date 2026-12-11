@@ -20,6 +20,7 @@ pub mod master;
 pub mod model;
 pub mod num;
 pub mod objectives;
+mod ordinary_replay;
 pub mod parallel;
 mod plan;
 pub mod power;

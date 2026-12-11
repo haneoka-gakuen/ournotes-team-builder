@@ -149,6 +149,8 @@ impl Objective for AccuracySeed {
 }
 pub struct LiveCore {
     pub input: Input,
+    replay: Option<crate::ordinary_replay::Pool>,
+    implicit_perfect: bool,
     timing: Option<(bool, Result<live::PhaseTiming, String>)>,
     pub high: Linear,
     pub low: Linear,
@@ -267,9 +269,17 @@ impl LiveCore {
     ) -> Self {
         let width = snaps.len() + 1;
         let table = slot_table(master, members, snaps);
-        let judgements = live::judgements_for_types(&chart.judgement_types, play);
+        let mut judgements = live::judgements_for_types(&chart.judgement_types, play);
+        let implicit_perfect = judgements.is_none();
+        let clock = live::FrameClock::for_play(play);
+        let replay = (judgements.as_ref().is_none_or(|grades| grades.iter().all(|&g| g == 5))
+            && crate::ordinary_replay::needs_team_scoring(master, snaps.iter(), &table.slots))
+            .then(|| crate::ordinary_replay::Pool::new(master, chart, clock, members, snaps, Arc::clone(&table.slots)));
+        if replay.is_some() && implicit_perfect {
+            judgements = Some(vec![5; chart.times.len()]);
+        }
         let mut input = chart::prepare(master, chart, 0, Vec::new(), judgements, 1.0, 100.0);
-        input.clock = live::FrameClock::for_play(play);
+        input.clock = clock;
         let timing = chart::timing_mode(play).map(|best| {
             (
                 best,
@@ -355,7 +365,7 @@ impl LiveCore {
             .iter()
             .flat_map(|slot| &slot.cumulative)
             .any(|factor| factor.requires_unbounded_bounds(input.times.len()));
-        let tight_play = input.life_base.is_finite()
+        let tight_play = replay.is_none() && input.life_base.is_finite()
             && input.life_base >= 0.0
             && timing.is_none()
             && !unbounded_cumulative
@@ -371,7 +381,7 @@ impl LiveCore {
                         convert.judgement == 5 && input.damage[convert.judgement] == 0.0
                     })
             });
-        let broad_play = !tight_play
+        let broad_play = replay.is_none() && !tight_play
             && timing.is_none()
             && !unbounded_cumulative
             && input.judgements.is_some()
@@ -533,7 +543,7 @@ impl LiveCore {
             [false; 5]
         };
 
-        let phase_play = timing.is_some() && input.judgements.is_some() && !unbounded_cumulative
+        let phase_play = replay.is_none() && timing.is_some() && input.judgements.is_some() && !unbounded_cumulative
             && input.life_base.is_finite() && input.life_base > 0.0 && (0.0..=1.0).contains(&input.life_onus)
             && input.damage.iter().chain(&input.note_frac).chain(&input.judge_frac).all(|value| value.is_finite() && *value >= 0.0)
             && input.combo_table.iter().all(|(_, value)| value.is_finite() && *value >= 0.0)
@@ -654,7 +664,7 @@ impl LiveCore {
         if phase_play {
             low.total = 0.0; low.prefix.fill(0.0); low.perfect_prefix.fill(0.0);
         }
-        let unbounded = unbounded_cumulative
+        let unbounded = replay.is_some() || unbounded_cumulative
             || timing.is_some() && input.judgements.is_some() && !phase_play
             || (input.judgements.is_some()
                 && !played_envelope && !phase_play
@@ -708,6 +718,8 @@ impl LiveCore {
         life_gates.dedup();
         Self {
             input,
+            replay,
+            implicit_perfect,
             timing,
             high,
             low,
@@ -870,7 +882,8 @@ impl LiveCore {
         pair
     }
     pub(crate) fn shape(&self, member: usize, snap: i32) -> usize {
-        self.ids[self.at(member, snap)]
+        let pair = self.at(member, snap);
+        if self.replay.is_some() { pair } else { self.ids[pair] }
     }
     pub fn score_high(&self, t: Totals) -> f64 {
         if self.unbounded { return f64::INFINITY; }
@@ -889,20 +902,31 @@ impl LiveCore {
     }
     pub fn evaluate(&mut self, team: &Team, power: i32) -> Result<Arc<Scores>, String> {
         let ids: [usize; 5] =
-            std::array::from_fn(|slot| self.ids[self.at(team.members[slot], team.snaps[slot])]);
+            std::array::from_fn(|slot| self.shape(team.members[slot], team.snaps[slot]));
         let key = (power, ids);
         if let Some(scores) = self.scores.get(&key) {
             return Ok(Arc::clone(scores));
         }
         self.input.power = power;
+        let slots = self.replay.as_ref().map_or(&self.slots, |pool| &pool.raw);
         self.input.slots = team
             .members
             .iter()
             .enumerate()
-            .map(|(slot, &m)| self.slot(m, team.snaps[slot]).clone())
+            .map(|(slot, &m)| slots[self.at(m, team.snaps[slot])].clone())
             .collect();
-        let (scores, curve) = match &self.timing {
-            Some((best, timing))
+        let mut selected;
+        let input = if self.replay.is_some() && self.implicit_perfect {
+            selected = self.input.clone();
+            selected.judgements = None;
+            &selected
+        } else {
+            &self.input
+        };
+        let replay = self.replay.as_ref().and_then(|pool|
+            pool.deck(team, &input.slots).map(|deck| (&pool.replay, deck)));
+        let (scores, curve) = match (&self.timing, replay) {
+            (Some((best, timing)), replay)
                 if self
                     .input
                     .slots
@@ -910,12 +934,14 @@ impl LiveCore {
                     .any(|slot| !slot.cumulative.is_empty()) =>
             {
                 (
-                    timing.as_ref().map_err(Clone::clone)?.scores(&self.input, *best)?,
+                    timing.as_ref().map_err(Clone::clone)?.team_scores(input, *best,
+                        replay.as_ref().map(|(replay, deck)| (*replay, deck.as_slice())))?,
                     None,
                 )
             }
-            _ if self.played_envelope => live::score_with_curve(&self.input)?,
-            _ => (live::score(&self.input)?, None),
+            (_, Some((replay, deck))) => (replay.scores(&deck, power)?, None),
+            _ if self.played_envelope => live::score_with_curve(input)?,
+            _ => (live::score(input)?, None),
         };
         let scores = Arc::new(scores);
         if let Some(curve) = curve {

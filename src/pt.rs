@@ -239,6 +239,21 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
         .iter()
         .filter(|m| !excluded.contains(&m.key))
         .collect();
+    let usable_snaps = box_.snaps.iter()
+        .filter(|s| c["noSnaps"] != true && !excluded_snaps.contains(&s.key));
+    let bindings = master::rows(&c["bindings"]);
+    let damage_free_ordinary_ap = !is_gk
+        && goal["route"] == "live"
+        && goal["rewardRoom"].is_null()
+        && master.live.damage[5] == 0.0
+        && crate::live::judgements_for_types(&[], &goal["play"]).is_none()
+        && !usable_snaps.clone().any(|snap| {
+            let wearers = usable.iter().copied().filter(|member| {
+                // A binding reserves both the member's slot and its snapshot.
+                bindings.iter().all(|b| (b[0] == member.key) == (b[1] == snap.key))
+            });
+            skills::can_damage_perfect(master, snap, wearers)
+        });
     if usable
         .iter()
         .map(|m| m.card.character_id)
@@ -248,7 +263,6 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
     {
         add(&mut issues, "inventory", "five-characters")
     }
-    let bindings = master::rows(&c["bindings"]);
     let mut required = keys(&c["requiredMembers"]);
     required.extend(
         bindings
@@ -673,14 +687,13 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
                 add(&mut issues, "skill", format!("{target}.leader-cumulative"))
             }
         }
-        for photo in std::iter::once(None).chain(
-            box_.snaps
-                .iter()
-                .filter(|s| c["noSnaps"] != true && !excluded_snaps.contains(&s.key))
-                .map(Some),
-        ) {
+        for photo in std::iter::once(None).chain(usable_snaps.clone().map(Some)) {
             let mut unsupported = Vec::new();
-            let slot = skills::resolve(master, member, photo, &mut unsupported);
+            let slot = if damage_free_ordinary_ap {
+                skills::resolve_for_damage_free_ap_validation(master, member, photo, &mut unsupported)
+            } else {
+                skills::resolve(master, member, photo, &mut unsupported)
+            };
             if is_gk
                 && slot
                     .convert

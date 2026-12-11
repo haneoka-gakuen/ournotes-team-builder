@@ -81,6 +81,11 @@ pub fn compile(master: &Master, source: &Source, level: f64) -> Result<Chart, St
         .as_ref()
         .filter(|e| !e.is_empty())
         .ok_or("chart without runtime enumeration")?;
+    Ok(compile_notes(master, enumeration, &source.skill_times_ms, &source.fever_ms, level))
+}
+
+pub(crate) fn compile_notes(master: &Master, enumeration: &[crate::chart::EnumerationNote],
+    skill_times: &[i32], fevers: &[(i32, i32)], level: f64) -> Chart {
     let notes: Vec<_> = enumeration
         .iter()
         .enumerate()
@@ -96,14 +101,14 @@ pub fn compile(master: &Master, source: &Source, level: f64) -> Result<Chart, St
         .filter_map(|n| master.live.note_percent.get(&n.op))
         .fold(0i32, |sum, &p| crate::num::i32(sum as f64 + p));
     let last_timing = notes.iter().map(|n| n.time_ms).max().unwrap_or(0).max(0);
-    Ok(Chart {
+    Chart {
         notes,
-        events: source.skill_times_ms.iter().copied().enumerate().collect(),
-        fevers: source.fever_ms.clone(),
+        events: skill_times.iter().copied().enumerate().collect(),
+        fevers: fevers.to_vec(),
         converted: core::ceil_i32(f(f(sum as f64) / 100.0)),
         last_timing,
         level,
-    })
+    }
 }
 fn choose(count: usize, wanted: i64, mut select: impl FnMut(usize)) {
     let mut remainder = 0i64;
@@ -162,6 +167,11 @@ pub fn judgement_stream(
     setup: Option<&Setup>,
     accuracy: Accuracy,
 ) -> Result<Play, String> {
+    judgement_stream_with_clock(master, chart, setup, accuracy, crate::live::FrameClock::default())
+}
+
+pub(crate) fn judgement_stream_with_clock(master: &Master, chart: &Chart, setup: Option<&Setup>,
+    accuracy: Accuracy, clock: crate::live::FrameClock) -> Result<Play, String> {
     let mut judged: Vec<_> = chart.notes.iter().filter(|n| is_judged(n.op)).collect();
     judged.sort_by_key(|n| (n.time_ms, n.id));
     let mut last = chart.last_timing;
@@ -178,7 +188,8 @@ pub fn judgement_stream(
     }
     let mut times = Vec::new();
     for k in 0.. {
-        let time = (k as f64 * 1000.0 / 60.0).floor() as i32;
+        let time = clock.tick(k);
+        if time < 0 { continue; }
         if time > last + 2000 {
             break;
         }
@@ -260,7 +271,7 @@ pub fn judgement_stream(
     }
     Ok(Play {
         frames: out,
-        dt: vec![f(1.0 / 60.0); times.len()],
+        dt: vec![f(1.0 / f64::from(clock.rate())); times.len()],
         just_eligible_ids: eligible.into_iter().map(|i| rows[i].1.id).collect(),
     })
 }
