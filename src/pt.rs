@@ -112,9 +112,10 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
     let gk = &goal["gekiso"];
     let is_gk = !gk.is_null();
     let challenge = goal["route"] == "challenge";
-    let ordinary_ap = !is_gk
+    let damage_free_ordinary_ap = !is_gk
         && goal["route"] == "live"
         && goal["rewardRoom"].is_null()
+        && master.live.damage[5] == 0.0
         && crate::live::judgements_for_types(&[], &goal["play"]).is_none();
     let items = goal["measure"] == "items";
     let cp = &goal["cpExchange"];
@@ -684,7 +685,7 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
                 .map(Some),
         ) {
             let mut unsupported = Vec::new();
-            let slot = if ordinary_ap {
+            let slot = if damage_free_ordinary_ap {
                 skills::resolve_for_ordinary_ap_validation(master, member, photo, &mut unsupported)
             } else {
                 skills::resolve(master, member, photo, &mut unsupported)

@@ -187,8 +187,7 @@ fn resolve_impl(
                 continue;
             }
             for row in at_level(master.support_skills.get(&id), snap.skill_levels[slot]) {
-                // The ordinary AP projection has zero damage. A LIFE guard
-                // cannot affect it, regardless of its activation conditions.
+                // When PERFECT deals no damage, a LIFE guard cannot affect ordinary AP.
                 if ordinary_ap && row.kind == 3003 {
                     continue;
                 }
