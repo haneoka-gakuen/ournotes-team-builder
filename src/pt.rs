@@ -112,11 +112,6 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
     let gk = &goal["gekiso"];
     let is_gk = !gk.is_null();
     let challenge = goal["route"] == "challenge";
-    let damage_free_ordinary_ap = !is_gk
-        && goal["route"] == "live"
-        && goal["rewardRoom"].is_null()
-        && master.live.damage[5] == 0.0
-        && crate::live::judgements_for_types(&[], &goal["play"]).is_none();
     let items = goal["measure"] == "items";
     let cp = &goal["cpExchange"];
     let has_cp = !cp.is_null();
@@ -244,6 +239,14 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
         .iter()
         .filter(|m| !excluded.contains(&m.key))
         .collect();
+    let usable_snaps = box_.snaps.iter()
+        .filter(|s| c["noSnaps"] != true && !excluded_snaps.contains(&s.key));
+    let damage_free_ordinary_ap = !is_gk
+        && goal["route"] == "live"
+        && goal["rewardRoom"].is_null()
+        && master.live.damage[5] == 0.0
+        && crate::live::judgements_for_types(&[], &goal["play"]).is_none()
+        && !usable_snaps.clone().any(|s| skills::can_damage_perfect(master, s, &usable));
     if usable
         .iter()
         .map(|m| m.card.character_id)
@@ -678,15 +681,10 @@ pub fn validate(master: &Master, request: &Value) -> Result<Vec<String>, String>
                 add(&mut issues, "skill", format!("{target}.leader-cumulative"))
             }
         }
-        for photo in std::iter::once(None).chain(
-            box_.snaps
-                .iter()
-                .filter(|s| c["noSnaps"] != true && !excluded_snaps.contains(&s.key))
-                .map(Some),
-        ) {
+        for photo in std::iter::once(None).chain(usable_snaps.clone().map(Some)) {
             let mut unsupported = Vec::new();
             let slot = if damage_free_ordinary_ap {
-                skills::resolve_for_ordinary_ap_validation(master, member, photo, &mut unsupported)
+                skills::resolve_for_damage_free_ap_validation(master, member, photo, &mut unsupported)
             } else {
                 skills::resolve(master, member, photo, &mut unsupported)
             };

@@ -70,6 +70,23 @@ fn judgements(master: &Master, ids: &[i32]) -> Vec<usize> {
 fn at_level(rows: Option<&Vec<SkillEffect>>, level: i32) -> impl Iterator<Item = &SkillEffect> {
     rows.into_iter().flatten().filter(move |r| r.level == level)
 }
+
+/// A conversion on any teammate can make a LIFE guard relevant to an all-PERFECT play.
+pub(crate) fn can_damage_perfect(master: &Master, snap: &Snap, members: &[&Member]) -> bool {
+    snap.card.support_skills.iter().zip(snap.skill_levels).any(|(&id, level)| {
+        id != 0 && at_level(master.support_skills.get(&id), level).any(|row| {
+            row.kind == 12006
+                && (1..=6).contains(&row.value)
+                && master.live.damage[row.value as usize] != 0.0
+                && judgements(master, &row.targets).contains(&5)
+                && members.iter().any(|member| {
+                    [row.condition_group, row.trigger_group].into_iter().all(|group_id| {
+                        !matches!(group(master, group_id, member), Some((false, _)))
+                    })
+                })
+        })
+    })
+}
 fn release_judgements(master: &Master, id: i32) -> Option<Vec<usize>> {
     if id <= 0 { return Some(Vec::new()); }
     let sets = master.condition_sets.get(&id)?;
@@ -114,7 +131,7 @@ pub fn resolve(
     resolve_impl(master, member, snap, unsupported, false)
 }
 
-pub(crate) fn resolve_for_ordinary_ap_validation(
+pub(crate) fn resolve_for_damage_free_ap_validation(
     master: &Master,
     member: &Member,
     snap: Option<&Snap>,
@@ -128,7 +145,7 @@ fn resolve_impl(
     member: &Member,
     snap: Option<&Snap>,
     unsupported: &mut Vec<String>,
-    ordinary_ap: bool,
+    ignore_life_guards: bool,
 ) -> Slot {
     let mut effects = Vec::new();
     for row in at_level(
@@ -187,8 +204,7 @@ fn resolve_impl(
                 continue;
             }
             for row in at_level(master.support_skills.get(&id), snap.skill_levels[slot]) {
-                // When PERFECT deals no damage, a LIFE guard cannot affect ordinary AP.
-                if ordinary_ap && row.kind == 3003 {
+                if ignore_life_guards && row.kind == 3003 {
                     continue;
                 }
                 let enabled = group(master, row.condition_group, member);
