@@ -77,6 +77,7 @@ impl PhaseTiming {
     }
 
     pub(crate) fn guide(&self, input: &Input, order: usize) -> Result<super::Timing, String> {
+        let input = &*input.with_conversion_grades();
         let mut plan = None;
         let scores = self.extremes(input, true, Some(order), Some(&mut plan))?;
         let plan = plan.ok_or("missing optimal timing inputs")?;
@@ -95,6 +96,7 @@ impl PhaseTiming {
 
     fn extremes(&self, input: &Input, best: bool, only: Option<usize>, mut plan: Option<&mut Option<FramePlan>>) -> Result<Vec<f64>, String> {
         super::validate(input)?;
+        let input = &*input.with_conversion_grades();
         if input.slots.iter().all(|slot| slot.cumulative.is_empty()) {
             return Ok(score(input)?.scores);
         }

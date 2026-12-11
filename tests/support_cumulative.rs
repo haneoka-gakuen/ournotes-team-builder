@@ -162,6 +162,31 @@ fn converted_judgements_share_the_cumulative_delivery_frame() {
 }
 
 #[test]
+fn perfect_input_can_be_downgraded_before_scoring_and_counting() {
+    let mut skill = slot(Vec::new());
+    skill.convert = Some(Conversion {
+        judgements: vec![PERFECT],
+        limit: Some(1.0),
+        judgement: MISS,
+        seconds: Some(5.0),
+        at_start: false,
+    });
+    let mut implicit = input(vec![skill], None, 3);
+    implicit.judge_frac[MISS] = 0.0;
+    let scores = live::score(&implicit).unwrap();
+    for (order, score) in live::orders().iter().zip(scores.scores) {
+        assert_eq!(score, if order[0] == 0 { 2000.0 } else { 3000.0 });
+    }
+
+    implicit.slots[0].cumulative.push(climbing(6, 5.0));
+    let mut explicit = implicit.clone();
+    explicit.judgements = Some(vec![PERFECT; 3]);
+    let frames: Vec<_> = implicit.times.iter().map(|&time| vec![time]).collect();
+    assert_eq!(live::score_timed(&implicit, &frames, true).unwrap().scores,
+               live::score_timed(&explicit, &frames, true).unwrap().scores);
+}
+
+#[test]
 fn cumulative_expiry_does_not_count_a_later_delivery_frame() {
     let mut all = input(vec![slot(vec![climbing(6, 0.499)])], None, 2);
     all.times = vec![101, 498];

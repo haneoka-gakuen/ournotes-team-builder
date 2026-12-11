@@ -8,6 +8,7 @@ mod timing_constraints;
 mod timing_guide;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BinaryHeap, HashMap},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock},
@@ -327,6 +328,24 @@ pub struct Input {
 }
 impl Input {
     fn frame_time(&self, time: i32) -> i32 { self.clock.frame_time(time) }
+
+    fn with_conversion_grades(&self) -> Cow<'_, Self> {
+        if self.judgements.is_none() {
+            if let Some(grades) = perfect_conversion_grades(&self.slots, self.times.len()) {
+                let mut input = self.clone();
+                input.judgements = Some(grades);
+                return Cow::Owned(input);
+            }
+        }
+        Cow::Borrowed(self)
+    }
+}
+
+/// Implicit PERFECTs can use AP scoring only when every skill preserves them.
+pub(crate) fn perfect_conversion_grades(slots: &[Slot], notes: usize) -> Option<Vec<usize>> {
+    slots.iter().filter_map(|slot| slot.convert.as_ref())
+        .any(|convert| convert.judgement != 5 && convert.judgements.contains(&5))
+        .then(|| vec![5; notes])
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -488,6 +507,7 @@ struct Delivery {
 /// combo, conversions and member-skill windows retain their chart-time contract.
 pub fn score_timed(input: &Input, frames: &[Vec<i32>], best: bool) -> Result<Scores, String> {
     validate(input)?;
+    let input = &*input.with_conversion_grades();
     let mut sorted;
     let frames = if frames.iter().any(|domain| domain.windows(2).any(|pair| pair[0] > pair[1])) {
         sorted = frames.to_vec();
@@ -498,6 +518,7 @@ pub fn score_timed(input: &Input, frames: &[Vec<i32>], best: bool) -> Result<Sco
 }
 pub fn score_reachable(input: &Input, timing: &crate::input_timing::InputTiming, best: bool) -> Result<Scores, String> {
     validate(input)?;
+    let input = &*input.with_conversion_grades();
     Ok(summarize(input.power, timed_scores(input, &timing.frames, best, Some(timing), (None, None), None, None)?))
 }
 fn closest_frame(domain: &[i32], wanted: i32) -> i32 {
@@ -2316,6 +2337,7 @@ fn validate(input: &Input) -> Result<(), String> {
 }
 fn score_internal(input:&Input,collect_curve:bool)->Result<(Scores,Option<[f64;3]>),String> {
     validate(input)?;
+    let input = &*input.with_conversion_grades();
     let n = input.times.len();
     if let Some(judgements) = &input.judgements {
         play(input, judgements,collect_curve)
@@ -2455,6 +2477,7 @@ pub fn timing(input: &Input, order_index: usize, before_ms: &[i32]) -> Option<Ti
     timing_with_inputs(input, order_index, before_ms, None)
 }
 pub fn timing_with_inputs(input: &Input, order_index: usize, before_ms: &[i32], inputs: Option<&crate::input_timing::InputTiming>) -> Option<Timing> {
+    let input = &*input.with_conversion_grades();
     let order = orders().get(order_index)?;
     let n = input.times.len();
     let advance_ms = input.clock.advance_ms();

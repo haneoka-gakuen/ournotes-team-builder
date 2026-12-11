@@ -267,7 +267,8 @@ impl LiveCore {
     ) -> Self {
         let width = snaps.len() + 1;
         let table = slot_table(master, members, snaps);
-        let judgements = live::judgements_for_types(&chart.judgement_types, play);
+        let judgements = live::judgements_for_types(&chart.judgement_types, play)
+            .or_else(|| live::perfect_conversion_grades(&table.slots, chart.times.len()));
         let mut input = chart::prepare(master, chart, 0, Vec::new(), judgements, 1.0, 100.0);
         input.clock = live::FrameClock::for_play(play);
         let timing = chart::timing_mode(play).map(|best| {
