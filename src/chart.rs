@@ -45,6 +45,7 @@ pub struct Source {
 }
 #[derive(Clone)]
 pub struct Chart {
+    pub(crate) enumeration: std::sync::Arc<[EnumerationNote]>,
     pub key: String,
     pub song: Song,
     pub difficulty: Difficulty,
@@ -124,6 +125,7 @@ pub fn compile(master: &Master, song: &Song, difficulty: &Difficulty, source: &S
     skill_order.sort_by_key(|&i| (source.skill_times_ms[i], i));
     let last_note_ms = times.last().copied().unwrap_or(0);
     Chart {
+        enumeration: enumeration.as_slice().into(),
         key: format!("{}:{}", song.id, difficulty.difficulty),
         song: song.clone(),
         difficulty: difficulty.clone(),

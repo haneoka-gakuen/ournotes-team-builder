@@ -71,23 +71,45 @@ fn at_level(rows: Option<&Vec<SkillEffect>>, level: i32) -> impl Iterator<Item =
     rows.into_iter().flatten().filter(move |r| r.level == level)
 }
 
+pub(crate) fn perfect_conversions<'a>(master: &'a Master, snap: &'a Snap)
+    -> impl Iterator<Item = &'a SkillEffect> {
+    snap.card.support_skills.iter().zip(snap.skill_levels)
+        .filter(|(&id, _)| id != 0)
+        .flat_map(|(&id, level)| at_level(master.support_skills.get(&id), level))
+        .filter(|row| {
+            row.kind == 12006 && (1..=6).contains(&row.value)
+                && row.value != 5 && judgements(master, &row.targets).contains(&5)
+        })
+}
+
+/// The compact scorer represents one conversion triggered by the wearer's LIVE skill.
+pub(crate) fn only_live_conversion(master: &Master, snap: &Snap) -> bool {
+    let mut rows = snap.card.support_skills.iter().zip(snap.skill_levels)
+        .filter(|(&id, _)| id != 0)
+        .flat_map(|(&id, level)| at_level(master.support_skills.get(&id), level));
+    let Some(row) = rows.next() else { return true; };
+    if rows.next().is_some() || row.kind != 12006 || !(1..=5).contains(&row.value)
+        || row.trigger_type != 1 || row.condition_group != 0 || row.release_group != 0
+        || row.reset_group != 0 || row.execute_limit != 0 || row.cumulative_id != 0 {
+        return false;
+    }
+    master.condition_sets.get(&row.trigger_group).and_then(|sets| match sets.as_slice() {
+        [set] => match set.as_slice() { [id] => master.conditions.get(id), _ => None },
+        _ => None,
+    }).is_some_and(|condition| condition.kind == 4010 && condition.positive && condition.targets.is_empty())
+}
+
 /// A conversion on any teammate can make a LIFE guard relevant to an all-PERFECT play.
 pub(crate) fn can_damage_perfect<'a>(
     master: &Master,
     snap: &Snap,
     wearers: impl Iterator<Item = &'a Member> + Clone,
 ) -> bool {
-    snap.card.support_skills.iter().zip(snap.skill_levels).any(|(&id, level)| {
-        id != 0 && at_level(master.support_skills.get(&id), level).any(|row| {
-            row.kind == 12006
-                && (1..=6).contains(&row.value)
-                && master.live.damage[row.value as usize] != 0.0
-                && judgements(master, &row.targets).contains(&5)
-                && wearers.clone().any(|member| {
-                    [row.condition_group, row.trigger_group].into_iter().all(|group_id| {
-                        !matches!(group(master, group_id, member), Some((false, _)))
-                    })
-                })
+    perfect_conversions(master, snap).any(|row| {
+        master.live.damage[row.value as usize] != 0.0 && wearers.clone().any(|member| {
+            [row.condition_group, row.trigger_group].into_iter().all(|group_id| {
+                !matches!(group(master, group_id, member), Some((false, _)))
+            })
         })
     })
 }

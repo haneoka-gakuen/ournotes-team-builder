@@ -277,6 +277,10 @@ impl From<u16> for FrameClock {
 }
 
 impl FrameClock {
+    pub(crate) fn rate(self) -> u16 { self.hz }
+    pub(crate) fn tick(self, index: i64) -> i32 {
+        (index * 1000 / i64::from(self.hz) - i64::from(self.phase)) as i32
+    }
     pub fn for_play(play: &serde_json::Value) -> Self {
         Self::from(play["frameRate"].as_u64().filter(|hz| matches!(hz, 30 | 60 | 90 | 120)).unwrap_or(60) as u16)
     }

@@ -15,6 +15,56 @@ struct FramePlan {
     frames: Arc<[i32]>,
 }
 impl PhaseTiming {
+    /// Each skill order and render phase has its own native conversion trace.
+    /// Only the delivery of cumulative counters is varied by the timing solver.
+    pub(crate) fn replay_extremes(&self, input: &Input, replay: &crate::ordinary_replay::Replay,
+        deck: &[crate::full::conditions::Performer], best: bool, only: Option<usize>,
+        mut guide: Option<&mut Option<super::Timing>>) -> Result<Vec<f64>, String> {
+        let mut shifted = input.clone();
+        for slot in &mut shifted.slots { slot.convert = None; }
+        let mut values = vec![if best { f64::NEG_INFINITY } else { f64::INFINITY }; 120];
+        let mut reachable = false;
+        for phase in 0..input.clock.phase_count() {
+            shifted.clock = input.clock.with_phase(phase);
+            let timing = match self.timing(shifted.clock, phase) {
+                Err(e) if e.starts_with("unreachable native judgement at note ") => continue,
+                result => result?,
+            };
+            if timing.frames.iter().any(Vec::is_empty) { continue; }
+            reachable = true;
+            let play = replay.frames(shifted.clock)?;
+            for (index, order) in super::orders().iter().enumerate() {
+                if only.is_some_and(|selected| index != selected) { continue; }
+                let grades = shifted.judgements.get_or_insert_with(|| vec![5; input.times.len()]);
+                grades.fill(0);
+                replay.order(deck, input.power, order, &play, Some(grades))?;
+                if grades.contains(&0) { return Err("ordinary-replay-note".into()); }
+                let value = timed_scores(&shifted, &timing.frames, best, Some(&timing),
+                    (Some(index), None), None, None)?[index];
+                if if best { value > values[index] } else { value < values[index] } {
+                    values[index] = value;
+                    if let Some(output) = guide.as_deref_mut() {
+                        let frames = super::timing_witness(&shifted, index, &timing, value)?;
+                        let base = replay.order(deck, input.power, order, &replay.frames(input.clock)?, None)?;
+                        *output = Some(super::optimal_timing(&shifted, index, &timing, &frames, value, base)?);
+                    }
+                }
+            }
+        }
+        if !reachable { return Err("unreachable native judgement timing".into()); }
+        Ok(values)
+    }
+
+    pub(crate) fn team_scores(&self, input: &Input, best: bool, replay: Option<(
+        &crate::ordinary_replay::Replay, &[crate::full::conditions::Performer],
+    )>) -> Result<Scores, String> {
+        match replay {
+            Some((replay, deck)) => Ok(summarize(input.power,
+                self.replay_extremes(input, replay, deck, best, None, None)?)),
+            None => self.scores(input, best),
+        }
+    }
+
     pub fn new(
         master: &Master,
         chart: &Chart,

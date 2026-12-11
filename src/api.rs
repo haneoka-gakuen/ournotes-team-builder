@@ -567,12 +567,20 @@ impl Engine {
                 100.0,
             );
             input.clock = live::FrameClock::for_play(play);
+            let replay = crate::ordinary_replay::Replay::for_team(
+                &self.master, chart, &input, &members, &snaps, music.music_type);
+            let nominal = |input: &live::Input| match &replay {
+                Some((replay, deck)) => replay.scores(deck, input.power),
+                None => live::score(input),
+            };
+            let timed = |input: &live::Input, best| live::PhaseTiming::new(
+                &self.master, chart, input.judgements.as_deref(), input.clock,
+            )?.team_scores(input, best, replay.as_ref().map(|(replay, deck)| (replay, deck.as_slice())));
             if let Some(displayed) = opponent_power.filter(|_| unsupported.is_empty()) {
                 input.power = displayed;
-                let nominal = live::score(&input)?;
+                let nominal = nominal(&input)?;
                 let upper = if input.slots.iter().any(|slot| !slot.cumulative.is_empty()) {
-                    live::PhaseTiming::new(&self.master, chart, input.judgements.as_deref(), input.clock)?
-                        .scores(&input, true)?.max
+                    timed(&input, true)?.max
                 } else {
                     nominal.max
                 };
@@ -581,8 +589,8 @@ impl Engine {
                 input.power = power.total as i32;
             }
             match chart::timing_mode(play) {
-                Some(best) if input.slots.iter().any(|slot| !slot.cumulative.is_empty()) => live::PhaseTiming::new(&self.master, chart, input.judgements.as_deref(), input.clock)?.scores(&input, best)?,
-                _ => live::score(&input)?,
+                Some(best) if input.slots.iter().any(|slot| !slot.cumulative.is_empty()) => timed(&input, best)?,
+                _ => nominal(&input)?,
             }
         };
         let mut ranks: BTreeMap<i32, i32> = BTreeMap::new();
@@ -4545,9 +4553,17 @@ impl Engine {
         if input.slots.iter().all(|slot| slot.cumulative.is_empty()) { return Ok(Value::Null); }
         let timing_inputs = crate::input_timing::InputTiming::new(&self.master, chart, input.judgements.as_deref(), input.clock)?;
         let phases = live::PhaseTiming::from_timing(timing_inputs);
-        let timing = phases.guide(&input, index)?;
+        let (timing, worst) = if let Some((replay, deck)) = crate::ordinary_replay::Replay::for_team(
+            &self.master, chart, &input, &resolved.members, &resolved.snaps, resolved.music.music_type) {
+            let mut guide = None;
+            phases.replay_extremes(&input, &replay, &deck, true, Some(index), Some(&mut guide))?;
+            let worst = phases.replay_extremes(&input, &replay, &deck, false, Some(index), None)?[index];
+            (guide.ok_or("missing optimal timing inputs")?, worst)
+        } else {
+            (phases.guide(&input, index)?, phases.order(&input, false, index)?)
+        };
         let mut output = json!(timing);
-        output["worst"] = json!(phases.order(&input, false, index)?);
+        output["worst"] = json!(worst);
         output["optimal"] = output["best"].clone();
         Ok(output)
     }

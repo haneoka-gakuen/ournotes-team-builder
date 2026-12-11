@@ -187,6 +187,41 @@ fn perfect_input_can_be_downgraded_before_scoring_and_counting() {
 }
 
 #[test]
+fn ordinary_team_scores_use_all_equipped_conversion_rows_and_their_triggers() {
+    use haneoka_team_engine::{api::Engine, runtime_chart};
+    use serde_json::{json, Value};
+    let fixture: Value = serde_json::from_str(include_str!("../examples/gekiso_room/fixture.json")).unwrap();
+    let source = runtime_chart::convert(&fixture["chart"]).unwrap();
+    let song = &fixture["song"];
+    let song_id = song["songId"].as_i64().unwrap() as i32;
+    let difficulty = song["difficulty"].as_i64().unwrap() as i32;
+    let mut roster = fixture["players"][0].clone();
+    roster["snaps"] = json!([{"key":"s51", "cardId":51, "level":1, "rank":1}]);
+    let scores = |effects: Value| {
+        let mut data = fixture["data"].clone();
+        data["skills"]["support"]["11"]["effects"] = effects;
+        let mut engine = Engine::compile(&data).unwrap();
+        engine.insert_chart(song_id, difficulty, source.clone()).unwrap();
+        let result = engine.evaluate(&roster, &fixture["teams"][0][0], song_id, difficulty).unwrap();
+        result["score"]["orders"].clone()
+    };
+    let downgrade = json!({"id": 10001, "level":1, "skillEffectType":12006, "skillTriggerType":1,
+        "skillTriggerConditionGroup":53, "activationTimeSecond":5, "skillTargetIDs":[41], "effectValue":2});
+    let mut upgrade = downgrade.clone();
+    upgrade["id"] = json!(10002);
+    upgrade["skillTargetIDs"] = json!([42]);
+    upgrade["effectValue"] = json!(5);
+    let plain = scores(json!([]));
+    let active = scores(json!([downgrade]));
+    assert_ne!(active, plain);
+    assert_eq!(scores(json!([downgrade, upgrade])), active);
+    let mut dormant = downgrade;
+    dormant["skillTriggerConditionGroup"] = json!(0);
+    dormant["activationTimeSecond"] = json!(200);
+    assert_eq!(scores(json!([dormant])), plain);
+}
+
+#[test]
 fn cumulative_expiry_does_not_count_a_later_delivery_frame() {
     let mut all = input(vec![slot(vec![climbing(6, 0.499)])], None, 2);
     all.times = vec![101, 498];
