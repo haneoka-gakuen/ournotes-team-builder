@@ -94,6 +94,7 @@ pub trait Objective {
     fn observe_hits(&mut self, hits: &[Hit]) {
         if let Some(hit) = hits.first() { self.observe_hit(hit); }
     }
+    fn event_order_rank_upper(&self, _team: &Team, _power: i32) -> Option<[f64; 3]> { None }
     fn event_settlement_rank(&mut self, _team: &Team, _power: i32) -> Result<Option<[f64; 3]>, String> {
         Ok(None)
     }

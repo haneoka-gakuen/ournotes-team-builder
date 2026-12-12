@@ -47,6 +47,10 @@ struct PlayedAssignment {
     base: (f64, f64),
     rows: Vec<Arc<Vec<(i32, f64, f64)>>>,
     power: f64,
+    picks: [Vec<(f64, f64)>; 5],
+    maxima: [(f64, f64); 5],
+    rank_orders: Option<(Arc<Vec<(usize, f64)>>, [usize; 5])>,
+    rank_ceiling: Vec<f64>,
 }
 // A fixed conversion and recovery program leaves only additive skill coefficients.
 struct PlayedTrajectory {
@@ -62,6 +66,7 @@ struct PlayedModel {
 }
 struct PlayedDomain {
     early_recovery: Option<Vec<usize>>,
+    rank_orders: Option<Arc<Vec<(usize, f64)>>>,
     models: Vec<Arc<PlayedModel>>,
     frequencies: [Vec<(usize, usize, u32)>; 5],
     base: (f64, f64),
@@ -1018,6 +1023,28 @@ impl LiveCore {
         let (anchor, orders) = self.reward_curves.as_ref()?.get(&ids)?;
         Some((orders, Self::power_curve_scale(power, *anchor)))
     }
+    pub(crate) fn reward_domain_curve(&self) -> Option<&[f64]> {
+        let curve = &self.played_assignment.as_ref()?.rank_ceiling;
+        (!curve.is_empty()).then_some(curve)
+    }
+    pub(crate) fn played_reward_scores(&self, team: &Team, power: i32) -> Option<[f64; 120]> {
+        if power < 0 { return None; }
+        let domain = self.played_assignment.as_ref()?;
+        if team.members != domain.members || team.snaps.iter().enumerate().any(|(slot, &snap)| !self.played_allowed[slot][(snap + 1) as usize]) { return None; }
+        let (models, positions) = domain.rank_orders.as_ref()?;
+        let shapes = positions.map(|slot| self.shape(team.members[slot], team.snaps[slot]));
+        let scale = (1.0 + RELATIVE_ERROR) / self.input.converted_count as f64;
+        let mut values = [0.0; 120];
+        for ((value, order), (model, base)) in values.iter_mut().zip(live::orders()).zip(models.iter()) {
+            let mut sum = *base;
+            for (event, &slot) in order.iter().enumerate().take(self.input.skill_times.len()) {
+                let weight = *self.played_weights.get(&(*model, shapes[slot], event))?;
+                sum = (sum + weight).next_up();
+            }
+            *value = ((power as f64 * sum).next_up() * scale).next_up();
+        }
+        Some(values)
+    }
     fn power_curve_scale(power: f64, anchor: i32) -> f64 {
         let unit = 2.0_f64.powi(-24);
         let rounding = ((1.0 + unit) / (1.0 - unit)).powi(12).next_up();
@@ -1441,16 +1468,14 @@ impl LiveCore {
     }
     fn played_score_terms(&self, assigned: &[i32], from: usize, maximum: bool) -> Option<(f64, f64)> {
         let domain = self.played_assignment.as_ref()?;
-        let rows = &domain.rows;
         let mut skill = 0.0;
-        for (index, row) in rows.iter().enumerate() {
-            let weight = row
-                .iter()
-                .filter(|entry| self.played_allowed[index][(entry.0 + 1) as usize]
-                    && (index >= from || assigned[index] == entry.0))
-                .map(|entry| if maximum { entry.2 } else { entry.1 })
-                .fold(f64::NEG_INFINITY, f64::max);
-            skill = (skill + weight).next_up();
+        for slot in 0..5 {
+            let (average, high) = if slot < from {
+                domain.picks[slot][(assigned[slot] + 1) as usize]
+            } else {
+                domain.maxima[slot]
+            };
+            skill = (skill + if maximum { high } else { average }).next_up();
         }
         Some((if maximum { domain.base.1 } else { domain.base.0 }, skill))
     }
@@ -1763,7 +1788,14 @@ impl LiveCore {
                     .iter()
                     .map(|row| row.capacity() * std::mem::size_of::<(usize, usize, u32)>())
                     .sum::<usize>();
+            let rank_orders = self.reward_curves.is_some().then(|| {
+                Arc::new(order_models.iter().map(|&context| {
+                    let model = &models[context];
+                    (model.id, (model.linear.total + error).next_up())
+                }).collect())
+            });
             PlayedDomain {
+                rank_orders,
                 base: (((if early_recovery.is_some() { 0.0 } else { mean }) + error).next_up(), (maximum + error).next_up()),
                 early_recovery,
                 models,
@@ -1864,11 +1896,65 @@ impl LiveCore {
         domain.bytes += (domain.rows.capacity() - row_capacity) * 128;
         self.played_bytes = self.played_bytes - bytes + domain.bytes
             + (domain.weights.capacity() - capacity) * 64;
+        let mut maxima = [(f64::NEG_INFINITY, f64::NEG_INFINITY); 5];
+        let picks = std::array::from_fn(|slot| {
+            let mut picks = vec![(f64::NEG_INFINITY, f64::NEG_INFINITY); self.width];
+            for &(snap, mean, high) in rows[slot].iter() {
+                let column = (snap + 1) as usize;
+                if self.played_allowed[slot][column] {
+                    picks[column] = (mean, high);
+                    maxima[slot].0 = maxima[slot].0.max(mean);
+                    maxima[slot].1 = maxima[slot].1.max(high);
+                }
+            }
+            picks
+        });
+        let rank_orders = domain.rank_orders.as_ref().map(|orders| {
+                let mut used = [false; 5];
+                let mapping = key.map(|program| {
+                    let position = physical.iter().enumerate().position(|(i, &value)| !used[i] && value == program).unwrap();
+                    used[position] = true;
+                    position
+                });
+                (Arc::clone(orders), mapping)
+            });
+        let rank_ceiling = rank_orders.as_ref().and_then(|(orders, mapping)| {
+            let mut cache = FxHashMap::default();
+            let mut result = Vec::with_capacity(120);
+            let shape_options: [Vec<usize>; 5] = std::array::from_fn(|slot| {
+                let mut shapes: Vec<_> = options[slot].iter().map(|&snap| self.ids[members[slot] * self.width + (snap + 1) as usize]).collect();
+                shapes.sort_unstable();
+                shapes.dedup();
+                shapes
+            });
+            let scale = ((1.0 + RELATIVE_ERROR) / self.input.converted_count as f64).next_up();
+            for (order, &(model, base)) in live::orders().iter().zip(orders.iter()) {
+                let mut sum = base;
+                for (event, &position) in order.iter().enumerate().take(self.input.skill_times.len()) {
+                    let slot = mapping[position];
+                    let weight = if let Some(&weight) = cache.get(&(model, slot, event)) { weight } else {
+                        let value = shape_options[slot].iter().try_fold(0.0_f64, |max, shape| {
+                            self.played_weights.get(&(model, *shape, event)).map(|&weight| max.max(weight))
+                        })?;
+                        cache.insert((model, slot, event), value);
+                        value
+                    };
+                    sum = (sum + weight).next_up();
+                }
+                result.push((sum * scale).next_up());
+            }
+            result.sort_unstable_by(f64::total_cmp);
+            Some(result)
+        }).unwrap_or_default();
         self.played_assignment = Some(PlayedAssignment {
             members: members.to_vec(),
             base: domain.base,
             rows,
             power: self.base_power,
+            picks,
+            maxima,
+            rank_orders,
+            rank_ceiling,
         });
         while self.played_bytes > 64 * 1024 * 1024 && self.played_domains.len() > 1 {
             let Some(old) = self.played_domain_order.pop_front() else {

@@ -1304,6 +1304,16 @@ impl Combined<'_> {
         }
         let chart_count = self.songs.len();
         let powers = self.team_powers(team)?;
+        if let Some(floor) = self.ordinary_cutoff.filter(|floor| cutoff.is_some_and(|limit| limit >= floor[0])) {
+            let rank = self.songs.iter().zip(&powers).try_fold([0.0; 3], |sums, (song, power)| {
+                let upper = song.objective.event_order_rank_upper(team, power.total.try_into().ok()?)?;
+                Some(std::array::from_fn::<_, 3, _>(|axis| sums[axis] + upper[axis]))
+            });
+            if rank.is_some_and(|values| values.map(|v| v / chart_count as f64) < floor) {
+                self.skipped_song_evaluations += chart_count as u64;
+                return Ok(search::Evaluation::Pruned(floor[0].next_down()));
+            }
+        }
         let bound = cutoff.filter(|_| {
             !self.songs.iter().any(|song| song.unbounded)
                 && powers.iter().all(|power| {
