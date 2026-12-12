@@ -12391,7 +12391,11 @@ impl ReplayObjective<'_> {
         } else {
             self.bound.as_ref()
         }?;
-        let unpenalized = bound.formation_order_ceilings(&team.members, &team.snaps, power);
+        let mut unpenalized = bound.formation_order_ceilings(&team.members, &team.snaps, power);
+        if let Some(local) = self.repair_windows.as_mut().and_then(|windows|
+            windows.order_ceilings(self.chart, &team.members, &team.snaps, power)) {
+            for (upper, scoped) in unpenalized.iter_mut().zip(local) { *upper = upper.min(scoped); }
+        }
         let mut ceilings = unpenalized.map(|upper| self.health_upper(proof, power, upper, false));
         if let Some(adjusted) = proof.and_then(|proof| self.life_bound(proof, &team.members, &team.snaps, 5)) {
             for (upper, value) in ceilings.iter_mut().zip(adjusted.formation_order_ceilings(&team.members, &team.snaps, power)) {

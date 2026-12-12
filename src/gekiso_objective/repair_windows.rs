@@ -30,7 +30,14 @@ pub(super) struct Prepared<'a> {
     suffix: [RepairGrades; 6],
     domain: u64,
     cache_limit: usize,
-    variants: HashMap<RepairGrades, (Option<crate::rewards::DeterministicBound>, u64)>,
+    variants: HashMap<
+        RepairGrades,
+        (
+            Option<crate::rewards::DeterministicBound>,
+            u64,
+            Vec<super::shared::SharedPrice>,
+        ),
+    >,
 }
 impl<'a> Prepared<'a> {
     pub(super) fn new(
@@ -243,7 +250,8 @@ impl<'a> Prepared<'a> {
         {
             return;
         }
-        for (bound, domain) in self.variants.values_mut() {
+        for (bound, domain, prices) in self.variants.values_mut() {
+            prices.clear();
             if let Some(bound) = bound {
                 bound.snapshot_power(Arc::clone(&rows));
             }
@@ -303,6 +311,26 @@ impl<'a> Prepared<'a> {
                 .fold(self.suffix[slot + 1], RepairGrades::join);
         }
     }
+    pub(super) fn order_ceilings(
+        &mut self,
+        chart: &Chart,
+        members: &[usize],
+        snaps: &[i32],
+        power: f64,
+    ) -> Option<[f64; 120]> {
+        self.upper(chart, members, snaps, 5, power, Criterion::Mean, None)?;
+        let grade = (0..5)
+            .map(|slot| self.rows[members[slot] * self.width + (snaps[slot] + 1) as usize])
+            .fold(RepairGrades::default(), RepairGrades::join);
+        Some(
+            self.variants
+                .get(&grade)?
+                .0
+                .as_ref()?
+                .formation_order_ceilings(members, snaps, power),
+        )
+    }
+
     pub(super) fn upper(
         &mut self,
         chart: &Chart,
@@ -331,7 +359,7 @@ impl<'a> Prepared<'a> {
         if self.variants.len() >= self.cache_limit && !self.variants.contains_key(&grade) {
             return None;
         }
-        let (bound, last) = self.variants.entry(grade).or_insert_with(|| {
+        let (bound, last, prices) = self.variants.entry(grade).or_insert_with(|| {
             let repaired = self
                 .notes
                 .iter()
@@ -370,7 +398,7 @@ impl<'a> Prepared<'a> {
                 }
                 bound.snapshot_power(Arc::clone(power));
             }
-            (bound, 0)
+            (bound, 0, Vec::new())
         });
         let bound = bound.as_mut()?;
         if *last != self.domain {
@@ -379,12 +407,49 @@ impl<'a> Prepared<'a> {
             } else {
                 bound.prepare_score_assignment(&self.roster, &self.options);
             }
+            prices.clear();
             *last = self.domain;
         }
-        let upper = bound.score_ceiling(team, assigned, fixed, power, criterion);
+        let mut upper = bound.score_ceiling(team, assigned, fixed, power, criterion);
         if let Some((base, totals, limit)) =
             pricing.filter(|&(_, _, limit)| fixed < 5 && upper >= limit && self.power.is_some())
         {
+            if criterion == Criterion::Mean {
+                if fixed == 0
+                    && prices.is_empty()
+                    && self
+                        .options
+                        .iter()
+                        .map(Vec::len)
+                        .fold(1usize, usize::saturating_mul)
+                        >= 128
+                {
+                    if let Some((constant, rows)) = bound.shared_assignment_mean_rows(team) {
+                        let profiles: Vec<_> = rows.into_iter().map(|value| [value; 5]).collect();
+                        let powers = self.power.as_ref().unwrap();
+                        let mut packed = Vec::with_capacity(self.width * 5);
+                        for &member in team {
+                            packed.extend_from_slice(
+                                &powers[member * self.width..(member + 1) * self.width],
+                            );
+                        }
+                        *prices = super::shared::SharedPrice::for_options(
+                            base,
+                            constant,
+                            self.width,
+                            &profiles,
+                            &packed,
+                            &self.options,
+                        );
+                    }
+                }
+                for price in prices.iter() {
+                    upper = upper.min(price.upper(assigned, fixed));
+                }
+                if upper < limit {
+                    return Some(upper);
+                }
+            }
             return Some(upper.min(bound.joint_score_ceiling(
                 team,
                 assigned,

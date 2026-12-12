@@ -904,6 +904,7 @@ fn recovery_program(master: &Master, actor: &Performer) -> Option<Vec<i32>> {
 }
 fn control_classes(master: &Master, chart: &Chart, deck: &[Performer], ordinary: &[(bool, bool)]) -> Vec<usize> {
     let mut classes: Vec<_> = ordinary.iter().enumerate().map(|(index, flags)| if flags.1 { index + 1 } else { 0 }).collect();
+    if classes.iter().all(|&class| class == 0) { return classes; }
     let mut frames: Vec<_> = chart.full.events.iter().map(|&(_, time)| chart.play.frames.partition_point(|frame| frame.time_ms < time)).collect();
     frames.sort_unstable();
     if frames.windows(2).any(|pair| pair[0] == pair[1]) { return classes; }
@@ -2053,6 +2054,7 @@ type OrdinaryTape = Arc<Vec<(usize, FactorCommand)>>;
 type OrdinaryOrders = [Option<OrdinaryTape>; 120];
 #[derive(Default)]
 struct IndependentOrdinaryCache {
+    static_tapes: HashMap<(Performer, usize), OrdinaryTape>,
     inputs: Vec<u8>,
     tapes: HashMap<(Performer, usize), OrdinaryTape>,
 }
@@ -2101,20 +2103,31 @@ fn independent_ordinary_orders(
             && local_group(row.trigger_group) && local_group(row.condition_group)
             && local_group(row.release_group) && local_group(row.reset_group)
     };
-    for actor in deck {
-        if let Some((id, level)) = actor.live_skill {
-            if !master.live_skills.get(&id).is_some_and(|rows|
-                rows.iter().filter(|row| row.level == level).all(local))
-            {
-                return Ok(None);
-            }
-        }
-        for &(id, level) in &actor.support_skills {
-            if !master.support_skills.get(&id).is_some_and(|rows|
-                rows.iter().filter(|row| row.level == level).all(local))
-            {
-                return Ok(None);
-            }
+    let static_row = |row: &SkillEffect| {
+        row.cumulative_id == 0 && [row.trigger_group, row.condition_group, row.release_group, row.reset_group]
+            .iter().all(|group| *group == 0 || master.condition_sets.get(group).is_some_and(|sets| {
+                sets.iter().flatten().all(|id| matches!(master.conditions[id].kind, 0 | 4010 | 5000 | 5020))
+            }))
+    };
+    let mut input_independent = [true; 5];
+    let mut programs = deck.to_vec();
+    for (slot, actor) in programs.iter_mut().enumerate() {
+        if actor.live_skill.is_some_and(|(id, _)| !master.live_skills.contains_key(&id))
+            || actor.support_skills.iter().any(|(id, _)| !master.support_skills.contains_key(id))
+        { return Ok(None); }
+        // Only ordinary rows are installed in this model. Keep all the
+        // member attributes consulted by the conditions on those rows.
+        actor.gekisou_skill = None;
+        actor.gekisou_support_skills.clear();
+        actor.mission_only = None;
+        actor.support_skills.retain(|&(id, level)| master.support_skills[&id].iter().any(|row| row.level == level));
+        let rows = actor.live_skill.into_iter().flat_map(|(id, level)|
+            master.live_skills[&id].iter().filter(move |row| row.level == level))
+            .chain(actor.support_skills.iter().flat_map(|&(id, level)|
+                master.support_skills[&id].iter().filter(move |row| row.level == level)));
+        for row in rows {
+            if !local(row) { return Ok(None); }
+            input_independent[slot] &= static_row(row);
         }
     }
     let mut events = [None; 5];
@@ -2128,41 +2141,50 @@ fn independent_ordinary_orders(
             pairs[actor][event] = true;
         }
     }
-    let mut fingerprint = draw.base.to_le_bytes().to_vec();
-    fingerprint.extend_from_slice(&(draw.inputs.len() as u32).to_le_bytes());
-    let mut inputs: Vec<Vec<crate::full::play::JudgedNote>> = vec![Vec::new(); chart.play.frames.len()];
-    for &(frame, offset) in &draw.inputs {
-        let inputs_at_frame = &chart.play.frames[frame].judged;
-        fingerprint.extend_from_slice(&(frame as u32).to_le_bytes());
-        fingerprint.extend_from_slice(&draw.bytes[offset..offset + inputs_at_frame.len()]);
-        inputs[frame] = inputs_at_frame.iter().enumerate().map(|(index, note)| {
-            crate::full::play::JudgedNote {
-                judgement: i32::from(draw.bytes[offset + index]),
-                ..*note
-            }
-        }).collect();
+    let mut fingerprint = Vec::new();
+    if input_independent.contains(&false) {
+        fingerprint.extend_from_slice(&draw.base.to_le_bytes());
+        fingerprint.extend_from_slice(&(draw.inputs.len() as u32).to_le_bytes());
+        for &(frame, offset) in &draw.inputs {
+            fingerprint.extend_from_slice(&(frame as u32).to_le_bytes());
+            fingerprint.extend_from_slice(&draw.bytes[offset..offset + chart.play.frames[frame].judged.len()]);
+        }
+        for &(frame, values) in &draw.life_changes {
+            fingerprint.extend_from_slice(&(frame as u32).to_le_bytes());
+            for value in values { fingerprint.extend_from_slice(&value.to_le_bytes()); }
+        }
     }
+    let mut actors: [[Option<OrdinaryTape>; 5]; 5] = {
+        let cache = chart.factored.lock().unwrap();
+        let cache = &cache.independent_ordinary;
+        let matches = cache.inputs == fingerprint;
+        std::array::from_fn(|slot| std::array::from_fn(|event| {
+            if !pairs[slot][event] { return None; }
+            let key = (programs[slot].clone(), event);
+            if input_independent[slot] { cache.static_tapes.get(&key).cloned() }
+            else if matches { cache.tapes.get(&key).cloned() }
+            else { None }
+        }))
+    };
     let initial = [(draw.base, draw.base); 2];
-    let mut life = vec![initial; chart.play.frames.len()];
-    for (index, &(frame, values)) in draw.life_changes.iter().enumerate() {
-        let through = draw.life_changes.get(index + 1).map_or(life.len(), |&(next, _)| next);
-        life[frame..through].fill([(values[0], values[1]), (values[2], values[3])]);
-        fingerprint.extend_from_slice(&(frame as u32).to_le_bytes());
-        for value in values { fingerprint.extend_from_slice(&value.to_le_bytes()); }
-    }
-    let mut actors: [[Option<OrdinaryTape>; 5]; 5] = std::array::from_fn(|_| std::array::from_fn(|_| None));
-    for (slot, actor) in deck.iter().enumerate() {
+    let mut stream = None;
+    for (slot, actor) in programs.iter().enumerate() {
         for (event, time) in events.into_iter().enumerate() {
-            if !pairs[slot][event] { continue; }
-            let key = (actor.clone(), event);
-            if let Some(tape) = {
-                let cache = chart.factored.lock().unwrap();
-                let cache = &cache.independent_ordinary;
-                (cache.inputs == fingerprint).then(|| cache.tapes.get(&key).cloned()).flatten()
-            } {
-                actors[slot][event] = Some(tape);
-                continue;
-            }
+            if !pairs[slot][event] || actors[slot][event].is_some() { continue; }
+            let (inputs, life) = stream.get_or_insert_with(|| {
+                let mut inputs = vec![Vec::new(); chart.play.frames.len()];
+                for &(frame, offset) in &draw.inputs {
+                    inputs[frame] = chart.play.frames[frame].judged.iter().enumerate().map(|(index, note)| {
+                        crate::full::play::JudgedNote { judgement: i32::from(draw.bytes[offset + index]), ..*note }
+                    }).collect();
+                }
+                let mut life = vec![initial; chart.play.frames.len()];
+                for (index, &(frame, values)) in draw.life_changes.iter().enumerate() {
+                    let through = draw.life_changes.get(index + 1).map_or(life.len(), |&(next, _)| next);
+                    life[frame..through].fill([(values[0], values[1]), (values[2], values[3])]);
+                }
+                (inputs, life)
+            });
             let mut model = Model::with_prepared_notes(
                 master, std::slice::from_ref(actor), chart.prepared_notes(),
                 &[(0, time.unwrap())], chart.params(), None, (0, false, None),
@@ -2173,7 +2195,7 @@ fn independent_ordinary_orders(
             let mut wake = i32::MIN;
             let mut previous_life = initial;
             let mut tape = Vec::new();
-            for (index, (frame, judged)) in chart.play.frames.iter().zip(&inputs).enumerate() {
+            for (index, (frame, judged)) in chart.play.frames.iter().zip(inputs.iter()).enumerate() {
                 if frame.time_ms < wake && judged.is_empty() && life[index] == previous_life { continue; }
                 if generation != crate::cancellation_generation() { return Err("cancelled".into()); }
                 model.life.freeze_frame(life[index]);
@@ -2190,11 +2212,17 @@ fn independent_ordinary_orders(
             actors[slot][event] = Some(Arc::clone(&tape));
             let mut cache = chart.factored.lock().unwrap();
             let cache = &mut cache.independent_ordinary;
-            if cache.inputs != fingerprint || cache.tapes.len() >= 128 {
-                cache.inputs.clone_from(&fingerprint);
-                cache.tapes.clear();
+            let key = (actor.clone(), event);
+            if input_independent[slot] {
+                if cache.static_tapes.len() >= 256 { cache.static_tapes.clear(); }
+                cache.static_tapes.insert(key, tape);
+            } else {
+                if cache.inputs != fingerprint || cache.tapes.len() >= 128 {
+                    cache.inputs.clone_from(&fingerprint);
+                    cache.tapes.clear();
+                }
+                cache.tapes.insert(key, tape);
             }
-            cache.tapes.insert(key, tape);
         }
     }
     let mut result = std::array::from_fn(|_| None);
@@ -2797,8 +2825,10 @@ fn scoring_profiles(master: &Master, chart: &Chart, deck: &[Performer], seeds: &
     else {
         return Ok(None);
     };
-    healthy_controls(master, chart, deck, &mut ordinary);
-    ignore_dead_heal_order(master, chart, deck, seeds, &mut ordinary)?;
+    if ordinary.iter().any(|flags| flags.0) {
+        healthy_controls(master, chart, deck, &mut ordinary);
+        if ordinary.iter().any(|flags| flags.1) { ignore_dead_heal_order(master, chart, deck, seeds, &mut ordinary)?; }
+    }
     Ok(Some(ordinary))
 }
 
