@@ -705,6 +705,7 @@ impl Engine {
                 reuse: RefCell::new(None),
                 incumbents: RefCell::new(Vec::new()),
                 full_master: scoped.master.clone(),
+                reference_base_mean: references.iter().map(|row| row.base_mean).sum::<f64>() / references.len() as f64,
                 references,
                 opponents: targets,
                 seeds,

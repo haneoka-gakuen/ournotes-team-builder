@@ -737,7 +737,7 @@ impl ScoreTape {
         while at < self.bytes.len() {
             let op = self.bytes[at];
             let prior_calculations = consecutive_calculations;
-            consecutive_calculations = if matches!(op, 3 | 5 | 6) {
+            consecutive_calculations = if matches!(op, 3 | 5 | 6 | 9) {
                 prior_calculations + 1
             } else {
                 0
@@ -807,7 +807,7 @@ impl ScoreTape {
                     }
                     factors.push(first, FactorHistory::new(delta, luck));
                 }
-                3 => {
+                3 | 9 => {
                     let time = self.i32(&mut at);
                     rewinds.calculate(time);
                 }

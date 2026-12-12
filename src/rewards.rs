@@ -2781,16 +2781,63 @@ struct FixedScoreOptions {
     converter: bool,
     minimum_conversion: f64,
 }
+struct PricedScoreOptions {
+    fixed: FixedScoreOptions,
+    frontiers: Arc<PowerFrontiers>,
+    mean_only: bool,
+}
 struct WindowPlane {
     constant: f64,
     values: [Vec<f64>; 5],
     best: [Vec<(i32, f64)>; 5],
     prices: Vec<(i32, f64)>,
 }
-pub(crate) struct WindowScoreBound {
+struct WindowScoreBound {
     planes: Vec<WindowPlane>,
     converted: f64,
 }
+// These matching planes depend on the choices available to each member,
+// independently of the physical order in which the choices are assigned.
+type WindowScoreKey = (usize, u64, [Vec<i32>; 5]);
+
+#[derive(Default)]
+pub(crate) struct WindowScoreCache {
+    roster: [usize; 5],
+    entries: HashMap<WindowScoreKey, Option<Arc<WindowScoreBound>>>,
+}
+
+pub(crate) struct WindowScoreView {
+    bound: Arc<WindowScoreBound>,
+    rows: [usize; 5],
+}
+
+impl WindowScoreCache {
+    pub(crate) fn prepare(
+        &mut self,
+        window: &crate::just_window::Prepared,
+        members: &[usize],
+        options: &[Vec<i32>],
+        base_power: f64,
+        input: WindowScoreInput<'_>,
+        converter_count: usize,
+    ) -> Option<WindowScoreView> {
+        let mut slots = [0, 1, 2, 3, 4];
+        slots.sort_unstable_by_key(|&slot| members[slot]);
+        let roster = slots.map(|slot| members[slot]);
+        if self.roster != roster || self.entries.len() >= 64 {
+            self.roster = roster;
+            self.entries.clear();
+        }
+        let key = (converter_count, base_power.to_bits(), slots.map(|slot| options[slot].clone()));
+        let bound = self.entries.entry(key).or_insert_with_key(|(_, _, choices)| {
+            WindowScoreBound::prepare(window, &roster, choices, base_power, input).map(Arc::new)
+        }).as_ref()?;
+        let mut rows = [0; 5];
+        for (row, slot) in slots.into_iter().enumerate() { rows[slot] = row; }
+        Some(WindowScoreView { bound: Arc::clone(bound), rows })
+    }
+}
+
 pub(crate) struct WindowScoreInput<'a> {
     pub base: f64,
     pub converted: f64,
@@ -2802,7 +2849,9 @@ impl WindowScoreBound {
     pub(crate) fn prepare(window: &crate::just_window::Prepared, members: &[usize], options: &[Vec<i32>], base_power: f64, input: WindowScoreInput<'_>) -> Option<Self> {
         let WindowScoreInput { base, converted, width, snapshot_power, all_coefficients } = input;
         if !base_power.is_finite() || base_power < 0.0 || snapshot_power.is_empty() { return None; }
-        let constraints = window.pricing_constraints()?;
+        // No price plane is needed when the domain already meets the
+        // necessary coverage constraints with every choice.
+        let constraints = window.domain_pricing_constraints(members, options)?;
         if constraints.is_empty() { return None; }
         let mut powers = std::array::from_fn::<_, 5, _>(|_| vec![f64::NEG_INFINITY; width]);
         let mut coefficients = powers.clone();
@@ -2830,49 +2879,57 @@ impl WindowScoreBound {
                 let (low, high) = choices.iter().map(|snap| raw[slot][(snap + 1) as usize]).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
                 (high - low).max(0.0)
             }).fold(1.0_f64, f64::max);
-            for &(required, widths) in &constraints {
-                for factor in [0.0, 0.25, 1.0, 4.0] {
-                    let mu = factor * spread / required.max(1.0);
-                    if !mu.is_finite() || mu < 0.0 { continue; }
-                    let mut values: [Vec<f64>; 5] = std::array::from_fn(|slot| {
+            let prices = std::iter::once((0.0, None)).chain(constraints.iter().flat_map(|&(required, row)| {
+                [0.25, 1.0, 4.0].into_iter().map(move |factor| (required, Some((factor, row))))
+            }));
+            for (required, phase) in prices {
+                let mu = phase.map_or(0.0, |(factor, _)| factor * spread / required.max(1.0));
+                if !mu.is_finite() || mu < 0.0 { continue; }
+                let mut values: [Vec<f64>; 5] = if let Some((_, widths)) = phase {
+                    std::array::from_fn(|slot| {
                         let member = members[slot];
                         (0..width).map(|col| {
                             let width_col = if col == 0 { width - 1 } else { col - 1 };
                             add(raw[slot][col], mul(mu, widths[member * width + width_col]))
                         }).collect()
-                    });
-                    let columns = width - 1 + 5;
-                    let mut matrix = vec![vec![-1e100; columns]; 5];
-                    for (slot, choices) in options.iter().enumerate() {
-                        for &snap in choices {
-                            let column = if snap < 0 { width - 1 + slot } else { snap as usize };
-                            matrix[slot][column] = values[slot][(snap + 1) as usize];
-                        }
+                    })
+                } else {
+                    raw.clone()
+                };
+                let columns = width - 1 + 5;
+                let mut matrix = vec![vec![-1e100; columns]; 5];
+                for (slot, choices) in options.iter().enumerate() {
+                    for &snap in choices {
+                        let column = if snap < 0 { width - 1 + slot } else { snap as usize };
+                        matrix[slot][column] = values[slot][(snap + 1) as usize];
                     }
-                    let mut matching = crate::assignment::Scratch::default();
-                    matching.maximum(&matrix, columns, Some(&mut [0; 5]));
-                    let prices = matching.column_prices(columns);
-                    for row in &mut values {
-                        for (value, price) in row[1..].iter_mut().zip(&prices) { *value = (*value - price).next_up(); }
-                    }
-                    let mut priced: Vec<_> = prices[..width - 1].iter().enumerate()
-                        .filter(|&(_, &price)| price > 0.0).map(|(snap, &price)| (snap as i32, price)).collect();
-                    priced.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                    let best: [Vec<(i32, f64)>; 5] = std::array::from_fn(|slot| {
-                        let mut row: Vec<_> = options[slot].iter().map(|&snap| (snap, values[slot][(snap + 1) as usize])).collect();
-                        let compare = |a: &(i32, f64), b: &(i32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-                        if row.len() > 6 { row.select_nth_unstable_by(5, compare); row.truncate(6); }
-                        row.sort_unstable_by(compare); row
-                    });
-                    let constant = (add(mul(lambda, base_power), up(base / lambda)) - (mu * required).next_down()).next_up();
-                    planes.push(WindowPlane { constant, values, best, prices: priced });
                 }
+                let mut matching = crate::assignment::Scratch::default();
+                matching.maximum(&matrix, columns, Some(&mut [0; 5]));
+                let prices = matching.column_prices(columns);
+                for row in &mut values {
+                    for (value, price) in row[1..].iter_mut().zip(&prices) { *value = (*value - price).next_up(); }
+                }
+                let mut priced: Vec<_> = prices[..width - 1].iter().enumerate()
+                    .filter(|&(_, &price)| price > 0.0).map(|(snap, &price)| (snap as i32, price)).collect();
+                priced.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                let best: [Vec<(i32, f64)>; 5] = std::array::from_fn(|slot| {
+                    let mut row: Vec<_> = options[slot].iter().map(|&snap| (snap, values[slot][(snap + 1) as usize])).collect();
+                    let compare = |a: &(i32, f64), b: &(i32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                    if row.len() > 6 { row.select_nth_unstable_by(5, compare); row.truncate(6); }
+                    row.sort_unstable_by(compare); row
+                });
+                let constant = (add(mul(lambda, base_power), up(base / lambda)) - (mu * required).next_down()).next_up();
+                planes.push(WindowPlane { constant, values, best, prices: priced });
             }
         }
         Some(Self { planes, converted })
     }
+}
+
+impl WindowScoreView {
     pub(crate) fn upper(&self, assigned: &[i32], from: usize) -> f64 {
-        self.planes.iter().map(|plane| {
+        self.bound.planes.iter().map(|plane| {
             let mut total = plane.constant;
             let mut free = 5 - from;
             for &(snap, price) in &plane.prices {
@@ -2880,11 +2937,12 @@ impl WindowScoreBound {
                 else if free > 0 { total = add(total, price); free -= 1; }
             }
             for slot in 0..5 {
-                let value = if slot < from { plane.values[slot][(assigned[slot] + 1) as usize] }
-                    else { plane.best[slot].iter().find(|(snap, _)| *snap < 0 || !assigned[..from].contains(snap)).map_or(f64::NEG_INFINITY, |(_, value)| *value) };
+                let row = self.rows[slot];
+                let value = if slot < from { plane.values[row][(assigned[slot] + 1) as usize] }
+                    else { plane.best[row].iter().find(|(snap, _)| *snap < 0 || !assigned[..from].contains(snap)).map_or(f64::NEG_INFINITY, |(_, value)| *value) };
                 total = add(total, value);
             }
-            if total < 0.0 { 0.0 } else { up(mul(total, total) / (4.0 * self.converted)) }
+            if total < 0.0 { 0.0 } else { up(mul(total, total) / (4.0 * self.bound.converted)) }
         }).fold(f64::INFINITY, f64::min)
     }
 }
@@ -2932,7 +2990,8 @@ pub(crate) struct DeterministicBound {
     pub(crate) base: f64,
     combo_multiplier: f64,
     capacity: usize,
-    window_score_bound: Option<WindowScoreBound>,
+    window_score_bound: Option<WindowScoreView>,
+    window_score_cache: WindowScoreCache,
     window_coefficients: Option<Vec<f64>>,
     pub(crate) coefficient_limit: usize,
     duals: Vec<Vec<RewardDual>>,
@@ -2945,7 +3004,8 @@ pub(crate) struct DeterministicBound {
     option_envelopes: Vec<[u32; 6]>,
     option_means: Vec<[f64; 6]>,
     option_converters: Vec<bool>,
-    score_frontiers: Vec<PowerFrontiers>,
+    score_frontiers: Vec<Arc<PowerFrontiers>>,
+    priced_score_options: Vec<VecDeque<PricedScoreOptions>>,
     mean_prices_only: Vec<bool>,
     pricing_frontiers: PricingFrontiers,
     sparse_matrix: [Vec<(usize, f64)>; 5],
@@ -4987,6 +5047,7 @@ impl DeterministicBound {
             combo_multiplier,
             capacity,
             window_score_bound: None,
+            window_score_cache: WindowScoreCache::default(),
             window_coefficients: None,
             coefficient_limit: 4096,
             duals: Vec::new(),
@@ -4999,7 +5060,8 @@ impl DeterministicBound {
             option_envelopes: vec![[0; 6]; members.len()],
             option_means: vec![[0.0; 6]; members.len()],
             option_converters: vec![false; members.len()],
-            score_frontiers: vec![Vec::new(); members.len()],
+            score_frontiers: vec![Arc::default(); members.len()],
+            priced_score_options: Vec::new(),
             mean_prices_only: vec![false; members.len()],
             pricing_frontiers: vec![vec![None; capacity + 1]; members.len()],
             sparse_matrix: std::array::from_fn(|_| Vec::new()),
@@ -5559,10 +5621,10 @@ impl DeterministicBound {
     pub(crate) fn prepare_window_score(&mut self, window: &crate::just_window::Prepared, members: &[usize], options: &[Vec<i32>], base_power: f64, criterion: crate::objectives::Criterion) {
         self.window_score_bound = None;
         if criterion != crate::objectives::Criterion::Mean || self.window_coefficients().is_none() { return; }
-        self.window_score_bound = WindowScoreBound::prepare(window, members, options, base_power, WindowScoreInput {
+        self.window_score_bound = self.window_score_cache.prepare(window, members, options, base_power, WindowScoreInput {
             base: self.base, converted: self.converted, width: self.width,
             snapshot_power: &self.snapshot_power, all_coefficients: self.window_coefficients.as_ref().unwrap(),
-        });
+        }, 0);
     }
     pub(crate) fn conversion_mask(&self) -> &[bool] { &self.converters }
     fn normalized_mean_row(&self, index: usize, count: usize, overlap: bool) -> f64 {
@@ -5606,6 +5668,18 @@ impl DeterministicBound {
     ) {
         self.prepare_score_rows(members, options, ScoreRows::Fixed);
     }
+    pub(crate) fn retain_single_chart_prices(&mut self) {
+        self.priced_score_options.resize_with(self.option_cache.len(), VecDeque::new);
+    }
+
+    fn set_fixed_score_options(&mut self, member: usize, row: FixedScoreOptions) {
+        self.option_envelopes[member] = row.envelopes;
+        self.option_means[member] = row.means;
+        self.option_normal[member] = row.normal;
+        self.option_converters[member] = row.converter;
+        self.option_minimum_conversion[member] = row.minimum_conversion;
+        self.option_cache[member] = Some(row.options);
+    }
     fn prepare_score_rows(&mut self, members: &[usize], options: &[Vec<i32>], mode: ScoreRows) {
         let price = mode != ScoreRows::Fixed;
         self.window_score_bound = None;
@@ -5616,22 +5690,26 @@ impl DeterministicBound {
         self.converter_options = None;
         for (slot, &member) in members.iter().enumerate() {
             self.pricing_frontiers[member].fill(None);
-            if !price
-                && self.fixed_score_options[member]
-                    .as_ref()
-                    .is_some_and(|row| row.options == options[slot])
+            let needs_rows = self.option_cache[member].as_ref() != Some(&options[slot])
+                || price && (self.score_frontiers[member].is_empty()
+                    || mode == ScoreRows::AllPrices && self.mean_prices_only[member]);
+            let priced = (price && needs_rows).then(|| {
+                self.priced_score_options.get(member)?.iter().find(|row| {
+                    row.fixed.options == options[slot]
+                        && (mode == ScoreRows::MeanPrices || !row.mean_only)
+                }).map(|row| (row.fixed.clone(), Arc::clone(&row.frontiers), row.mean_only))
+            }).flatten();
+            if let Some((fixed, frontiers, mean_only)) = priced {
+                self.set_fixed_score_options(member, fixed);
+                self.score_frontiers[member] = frontiers;
+                self.mean_prices_only[member] = mean_only;
+            } else if !price && self.fixed_score_options[member].as_ref()
+                .is_some_and(|row| row.options == options[slot])
             {
-                let row = self.fixed_score_options[member].as_ref().unwrap();
-                self.option_envelopes[member] = row.envelopes;
-                self.option_means[member] = row.means;
-                self.option_normal[member] = row.normal;
-                self.option_converters[member] = row.converter;
-                self.option_minimum_conversion[member] = row.minimum_conversion;
-                self.option_cache[member] = Some(row.options.clone());
-                self.score_frontiers[member].clear();
-            } else if self.option_cache[member].as_ref() != Some(&options[slot])
-                || price && (self.score_frontiers[member].is_empty() || mode == ScoreRows::AllPrices && self.mean_prices_only[member])
-            {
+                let row = self.fixed_score_options[member].as_ref().unwrap().clone();
+                self.set_fixed_score_options(member, row);
+                self.score_frontiers[member] = Arc::default();
+            } else if needs_rows {
                 let mut rows = [[0.0_f64; 5]; 6];
                 let mut means = [0.0_f64; 6];
                 let mut normal = (0usize, 0.0_f64);
@@ -5690,9 +5768,9 @@ impl DeterministicBound {
                 }
                 if price {
                     self.mean_prices_only[member] = mode == ScoreRows::MeanPrices;
-                    self.score_frontiers[member] = frontiers;
+                    self.score_frontiers[member] = Arc::new(frontiers);
                 } else {
-                    self.score_frontiers[member].clear();
+                    self.score_frontiers[member] = Arc::default();
                 }
                 self.option_envelopes[member] = rows.map(|row| self.intern(row));
                 self.option_means[member] = means;
@@ -5705,15 +5783,26 @@ impl DeterministicBound {
                     .map(|&snap| self.conversion_extras[member * self.width + (snap + 1) as usize])
                     .fold(f64::INFINITY, f64::min);
                 self.option_cache[member] = Some(options[slot].clone());
-                if !price && options[slot].len() > 1 {
-                    self.fixed_score_options[member] = Some(FixedScoreOptions {
+                if options[slot].len() > 1 && (!price || !self.priced_score_options.is_empty()) {
+                    let fixed = FixedScoreOptions {
                         options: options[slot].clone(),
                         envelopes: self.option_envelopes[member],
                         means: self.option_means[member],
                         normal: self.option_normal[member],
                         converter: self.option_converters[member],
                         minimum_conversion: self.option_minimum_conversion[member],
-                    });
+                    };
+                    if price {
+                        let recent = &mut self.priced_score_options[member];
+                        if recent.len() == 3 { recent.pop_front(); }
+                        recent.push_back(PricedScoreOptions {
+                            fixed,
+                            frontiers: Arc::clone(&self.score_frontiers[member]),
+                            mean_only: self.mean_prices_only[member],
+                        });
+                    } else {
+                        self.fixed_score_options[member] = Some(fixed);
+                    }
                 }
             }
             self.assignment_converters[slot] = self.option_converters[member];
@@ -6646,6 +6735,11 @@ impl DeterministicBound {
     }
     pub(crate) fn snapshot_power(&mut self, power: Arc<Vec<f64>>) {
         self.nonnegative_snapshots = power.iter().all(|value| value.is_finite() && *value >= 0.0);
+        if !Arc::ptr_eq(&self.snapshot_power, &power) {
+            self.window_score_cache.entries.clear();
+            self.priced_score_options.iter_mut().for_each(VecDeque::clear);
+            self.score_frontiers.fill(Arc::default());
+        }
         self.snapshot_power = power;
     }
     pub(crate) fn just_ceiling(&self) -> usize {

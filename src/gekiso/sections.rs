@@ -86,14 +86,24 @@ pub(crate) fn metrics(
     deck: &[Performer],
     seed: i32,
 ) -> Result<[i32; 3], String> {
-    let mut model = Model::new(
+    Ok(metric_upper(master, chart, deck, seed, None)?.expect("unbounded metric replay"))
+}
+
+pub(crate) fn metric_upper(
+    master: &Master,
+    chart: &Chart,
+    deck: &[Performer],
+    seed: i32,
+    minimum: Option<(f64, [f64; 3])>,
+) -> Result<Option<[i32; 3]>, String> {
+    let mut model = Model::with_prepared_notes(
         master,
         deck,
-        &chart.full.notes,
+        chart.prepared_notes(),
         &chart.full.events,
         chart.params(),
         Some(&chart.setup),
-        (seed, false),
+        (seed, false, None),
     )?;
     chart.fixed_life(&mut model);
     model.score.score.record_only = true;
@@ -103,6 +113,21 @@ pub(crate) fn metrics(
             return Err("cancelled".into());
         }
         model.count_frame(frame.time_ms, &frame.judged, chart.play.dt[index])?;
+        if index % 64 == 0 {
+            let states = &model.gk.as_ref().unwrap().controller.states;
+            if let Some((minimum, reference)) = minimum {
+                if states.iter().zip(reference).enumerate().any(|(range, (state, reference))| {
+                    state.state == gekisou::FINISH && reference >= 0.0
+                        && (f64::from(Standing::from_state(state, chart.setup.missions[range]).metric) + 1.0)
+                            / (reference + 1.0) < minimum
+                }) {
+                    return Ok(None);
+                }
+            }
+            if states.iter().all(|state| state.state == gekisou::FINISH) {
+                break;
+            }
+        }
     }
     let g = model.gk.as_ref().unwrap();
     let result = std::array::from_fn(|range| {
@@ -113,7 +138,7 @@ pub(crate) fn metrics(
         let full = super::replay_order_mode(master, chart, deck, 1, 0, (seed, false))?;
         debug_assert_eq!(result, full.missions);
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 pub(crate) fn metric_samples(master: &Master, chart: &Chart, deck: &[Performer], seeds: &[i32]) -> Result<Vec<[i32; 3]>, String> {

@@ -6,9 +6,10 @@ use std::cell::RefCell;
 
 #[derive(Default)]
 pub(crate) struct Reuse {
-    actor_ids: HashMap<Performer, u32>,
-    actors: HashMap<(usize, i32), Performer>,
-    metrics: Vec<HashMap<[u32; 5], [f64; 3]>>,
+    actor_ids: HashMap<Performer, usize>,
+    programs_by_id: Vec<Performer>,
+    actors: HashMap<(usize, i32), Option<usize>>,
+    metric_ranks: HashMap<[usize; 5], [f64; 2]>,
     ceilings: HashMap<Vec<usize>, [f64; 2]>,
     scores: HashMap<(Vec<usize>, Vec<i32>), Exact>,
     replay: Option<SectionReplay>,
@@ -153,6 +154,7 @@ pub(crate) struct Plan {
     pub opponents: Vec<Option<OpponentSamples>>,
     pub seeds: Vec<i32>,
     pub max_base_loss: f64,
+    pub reference_base_mean: f64,
     pub base_bounds: bool,
     pub reference_hit: Option<Hit>,
     pub score_ceiling: Option<f64>,
@@ -160,9 +162,11 @@ pub(crate) struct Plan {
     pub window_traces: Vec<Option<crate::just_window::Trace>>,
 }
 impl Plan {
-    fn floor(&self) -> f64 {
-        self.references.iter().map(|row| row.base_mean).sum::<f64>() / self.references.len() as f64
-            * (1.0 - self.max_base_loss)
+    pub(super) fn floor(&self) -> f64 {
+        self.reference_base_mean * (1.0 - self.max_base_loss)
+    }
+    pub(super) fn pruning_floor(&self) -> f64 {
+        if self.base_bounds { (self.floor() - 1e-8).next_down() } else { f64::NEG_INFINITY }
     }
     pub fn rank(&self, summaries: &[Summary], details: &[Value]) -> Exact {
         if self.minimum_window.is_some_and(|minimum| {
@@ -203,7 +207,7 @@ impl Plan {
         let versus = self.opponents.iter().any(Option::is_some);
         let key = if versus { sum } else { weakest };
         let secondary = if versus { weakest } else { sum };
-        let performance = json!({"versus":versus,"sampled":summaries.iter().any(|row|row.sampled),"ranges":ranges,"baseMean":base,"referenceBaseMean":self.references.iter().map(|r|r.base_mean).sum::<f64>()/count,
+        let performance = json!({"versus":versus,"sampled":summaries.iter().any(|row|row.sampled),"ranges":ranges,"baseMean":base,"referenceBaseMean":self.reference_base_mean,
             "bonusMean":summaries.iter().map(|r|r.bonus_mean).sum::<f64>()/count,"totalMean":total,"maxBaseLoss":self.max_base_loss,
             "baseline":self.references,"songs":summaries,"allWin":if versus {Some(summaries.iter().map(|r|r.all_win.unwrap_or(0.0)).sum::<f64>()/count)}else{None}});
         let mut exact = Exact {
@@ -242,15 +246,18 @@ pub(super) struct Wrapper<'a, 'b> {
     programs: HashMap<Performer, usize>,
     ids: HashMap<(usize, i32), usize>,
     fields: crate::support_aliases::ContextFields,
-    actors: HashMap<(usize, i32), Performer>,
-    metrics: Vec<HashMap<[u32; 5], [f64; 3]>>,
-    actor_ids: HashMap<Performer, u32>,
+    actors: HashMap<(usize, i32), Option<usize>>,
+    metric_ranks: HashMap<[usize; 5], [f64; 2]>,
+    actor_ids: HashMap<Performer, usize>,
+    programs_by_id: Vec<Performer>,
+    metric_bounds: bool,
+    perfect_judgements: bool,
     scores: HashMap<(Vec<usize>, Vec<i32>), Exact>,
     replay: Option<SectionReplay>,
     metric_master: Master,
     floor_rank: Option<[f64; 3]>,
     inert_snapshots: bool,
-    domain_rank: Option<[f64; 3]>,
+    domain_team: Option<Team>,
     just_ceiling: Option<Vec<Chart>>,
     just_ceil_cache: HashMap<Vec<usize>, [f64; 2]>,
 }
@@ -264,10 +271,7 @@ impl<'a, 'b> Wrapper<'a, 'b> {
         floor_rank: Option<[f64; 3]>,
     ) -> Self {
         let mut metric_master = env.master.clone();
-        let mut reused = plan.reuse.borrow_mut().take().unwrap_or_default();
-        if reused.metrics.len() != charts.len() {
-            reused.metrics = (0..charts.len()).map(|_| HashMap::default()).collect();
-        }
+        let reused = plan.reuse.borrow_mut().take().unwrap_or_default();
         let retain = |skills: &std::collections::BTreeMap<i32, crate::master::GekisoSkill>| {
             skills
                 .iter()
@@ -394,6 +398,10 @@ impl<'a, 'b> Wrapper<'a, 'b> {
         } else {
             None
         };
+        let fields = crate::support_aliases::ContextFields::new(&metric_master);
+        let metric_bounds = fields.owner_local() && plan.opponents.iter().all(Option::is_none)
+            && charts.iter().all(|chart| !gekiso::uses_full_replay(env.master, chart, &plan.seeds));
+        let perfect_judgements = charts.iter().all(|chart| chart.judgements.iter().all(|&grade| grade >= 5));
         Self {
             base,
             env,
@@ -403,21 +411,24 @@ impl<'a, 'b> Wrapper<'a, 'b> {
             floor_rank,
             programs: HashMap::default(),
             ids: HashMap::default(),
-            fields: crate::support_aliases::ContextFields::new(&metric_master),
+            fields,
             metric_master,
             inert_snapshots,
-            domain_rank: None,
+            domain_team: None,
             just_ceiling,
             just_ceil_cache: reused.ceilings,
             actors: reused.actors,
-            metrics: reused.metrics,
+            metric_ranks: reused.metric_ranks,
+            programs_by_id: reused.programs_by_id,
+            metric_bounds,
+            perfect_judgements,
             actor_ids: reused.actor_ids,
             scores: reused.scores,
             replay: reused.replay,
         }
     }
     fn bound_key(&self, score: f64) -> f64 {
-        if self.plan.base_bounds && score < self.plan.floor() {
+        if score < self.plan.pruning_floor() {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
@@ -437,200 +448,201 @@ impl<'a, 'b> Wrapper<'a, 'b> {
         self.ids.insert((member, snap), id);
         id
     }
-    fn metric_actor(&mut self, member: usize, snap: i32) -> Option<Performer> {
-        if !self.actors.contains_key(&(member, snap)) {
-            let full = Performer::from_member(
-                self.env.master,
-                &self.env.members[member],
-                (snap >= 0).then(|| &self.env.snaps[snap as usize]),
-            );
-            if self.charts.iter().any(|chart| {
-                gekiso::replay_random_skills(self.env.master, chart, std::slice::from_ref(&full))
-            }) {
-                return None;
-            }
-            let normal = full
-                .live_skill
-                .into_iter()
-                .flat_map(|(id, level)| {
-                    self.env
-                        .master
-                        .live_skills
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .filter(move |row| row.level == level)
-                })
-                .chain(full.support_skills.iter().flat_map(|&(id, level)| {
-                    self.env
-                        .master
-                        .support_skills
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .filter(move |row| row.level == level)
-                }));
-            let perfect = self
-                .charts
-                .iter()
-                .all(|chart| chart.judgements.iter().all(|&grade| grade >= 5));
-            if normal.clone().any(|row| {
-                !(2000..=2005).contains(&row.kind)
-                    && row.kind != 15000
-                    && !(row.kind == 3001
-                        && row.value >= 0
-                        && self.env.master.live.life_base == 1000.0)
-                    && !(row.kind == 12006
-                        && perfect
-                        && row.targets.iter().all(|id| {
-                            self.env
-                                .master
-                                .targets
-                                .get(id)
-                                .is_some_and(|target| target.judgement < 5)
-                        }))
-            }) {
-                return None;
-            }
-            let mut actor = full.gekiso_only();
-            actor.gekisou_support_skills.retain(|&(id, level)| {
-                self.metric_master
-                    .gekiso_support_skills
-                    .get(&id)
-                    .is_some_and(|skill| {
-                        (skill.mission_type == 4
-                            || self
-                                .charts
-                                .iter()
-                                .any(|chart| chart.setup.missions.contains(&skill.mission_type)))
-                            && skill.effects.iter().any(|row| row.level == level)
-                    })
-            });
-            let rows: Vec<_> = actor
-                .gekisou_skill
-                .into_iter()
-                .filter_map(|(id, level)| {
-                    self.metric_master
-                        .gekiso_skills
-                        .get(&id)
-                        .map(|skill| (skill, level))
-                })
-                .chain(
-                    actor
-                        .gekisou_support_skills
-                        .iter()
-                        .filter_map(|&(id, level)| {
-                            self.metric_master
-                                .gekiso_support_skills
-                                .get(&id)
-                                .map(|skill| (skill, level))
-                        }),
-                )
-                .flat_map(|(skill, level)| {
-                    skill.effects.iter().filter(move |row| row.level == level)
-                })
-                .collect();
-            if rows.iter().any(|row| {
-                !((11000..=11005).contains(&row.kind)
-                    || (12000..=12006).contains(&row.kind)
-                    || (13000..=13005).contains(&row.kind)
-                    || [3004, 4004].contains(&row.kind))
-            }) {
-                return None;
-            }
-            if rows.iter().any(|row| row.kind == 12006 && row.value < 5) {
-                return None;
-            }
-            if rows
-                .into_iter()
-                .flat_map(|row| {
-                    [
-                        row.trigger_group,
-                        row.condition_group,
-                        row.release_group,
-                        row.reset_group,
-                    ]
-                })
-                .flat_map(|group| {
-                    self.metric_master
-                        .condition_sets
-                        .get(&group)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                })
-                .any(|id| {
-                    self.metric_master
-                        .conditions
-                        .get(id)
-                        .is_some_and(|condition| condition.kind == 4011)
-                })
-            {
-                return None;
-            }
-            self.fields.normalize(&self.metric_master, &mut actor);
-            self.actors.insert((member, snap), actor);
+    fn metric_actor(&mut self, member: usize, snap: i32) -> Option<usize> {
+        if let Some(&cached) = self.actors.get(&(member, snap)) {
+            return cached;
         }
-        Some(self.actors[&(member, snap)].clone())
+        let id = self.build_metric_actor(member, snap).map(|actor| {
+            *self.actor_ids.entry(actor.clone()).or_insert_with(|| {
+                let id = self.programs_by_id.len();
+                self.programs_by_id.push(actor);
+                id
+            })
+        });
+        self.actors.insert((member, snap), id);
+        id
     }
-    fn metric_rank(&mut self, team: &Team) -> Option<[f64; 2]> {
-        if self.plan.opponents.iter().any(Option::is_some)
-            || !self.fields.owner_local()
-            || self.charts.iter().any(|chart| {
-                crate::gekiso::uses_full_replay(self.env.master, chart, &self.plan.seeds)
+
+    fn build_metric_actor(&mut self, member: usize, snap: i32) -> Option<Performer> {
+        let full = Performer::from_member(
+            self.env.master,
+            &self.env.members[member],
+            (snap >= 0).then(|| &self.env.snaps[snap as usize]),
+        );
+        if self.charts.iter().any(|chart| {
+            gekiso::replay_random_skills(self.env.master, chart, std::slice::from_ref(&full))
+        }) {
+            return None;
+        }
+        let normal = full
+            .live_skill
+            .into_iter()
+            .flat_map(|(id, level)| {
+                self.env
+                    .master
+                    .live_skills
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .filter(move |row| row.level == level)
+            })
+            .chain(full.support_skills.iter().flat_map(|&(id, level)| {
+                self.env
+                    .master
+                    .support_skills
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .filter(move |row| row.level == level)
+            }));
+        if normal.clone().any(|row| {
+            !(2000..=2005).contains(&row.kind)
+                && row.kind != 15000
+                && !(row.kind == 3001
+                    && row.value >= 0
+                    && self.env.master.live.life_base == 1000.0)
+                && !(row.kind == 12006
+                    && self.perfect_judgements
+                    && row.targets.iter().all(|id| {
+                        self.env
+                            .master
+                            .targets
+                            .get(id)
+                            .is_some_and(|target| target.judgement < 5)
+                    }))
+        }) {
+            return None;
+        }
+        let mut actor = full.gekiso_only();
+        actor.gekisou_support_skills.retain(|&(id, level)| {
+            self.metric_master
+                .gekiso_support_skills
+                .get(&id)
+                .is_some_and(|skill| {
+                    (skill.mission_type == 4
+                        || self
+                            .charts
+                            .iter()
+                            .any(|chart| chart.setup.missions.contains(&skill.mission_type)))
+                        && skill.effects.iter().any(|row| row.level == level)
+                })
+        });
+        let rows: Vec<_> = actor
+            .gekisou_skill
+            .into_iter()
+            .filter_map(|(id, level)| {
+                self.metric_master
+                    .gekiso_skills
+                    .get(&id)
+                    .map(|skill| (skill, level))
+            })
+            .chain(
+                actor
+                    .gekisou_support_skills
+                    .iter()
+                    .filter_map(|&(id, level)| {
+                        self.metric_master
+                            .gekiso_support_skills
+                            .get(&id)
+                            .map(|skill| (skill, level))
+                    }),
+            )
+            .flat_map(|(skill, level)| {
+                skill.effects.iter().filter(move |row| row.level == level)
+            })
+            .collect();
+        if rows.iter().any(|row| {
+            !((11000..=11005).contains(&row.kind)
+                || (12000..=12006).contains(&row.kind)
+                || (13000..=13005).contains(&row.kind)
+                || [3004, 4004].contains(&row.kind))
+        }) {
+            return None;
+        }
+        if rows.iter().any(|row| row.kind == 12006 && row.value < 5) {
+            return None;
+        }
+        if rows
+            .into_iter()
+            .flat_map(|row| {
+                [
+                    row.trigger_group,
+                    row.condition_group,
+                    row.release_group,
+                    row.reset_group,
+                ]
+            })
+            .flat_map(|group| {
+                self.metric_master
+                    .condition_sets
+                    .get(&group)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .any(|id| {
+                self.metric_master
+                    .conditions
+                    .get(id)
+                    .is_some_and(|condition| condition.kind == 4011)
             })
         {
             return None;
         }
-        let deck = team
-            .members
-            .iter()
-            .zip(&team.snaps)
-            .map(|(&member, &snap)| self.metric_actor(member, snap))
-            .collect::<Option<Vec<_>>>()?;
-        let key = std::array::from_fn(|index| {
-            let next = self.actor_ids.len() as u32;
-            *self.actor_ids.entry(deck[index].clone()).or_insert(next)
-        });
+        self.fields.normalize(&self.metric_master, &mut actor);
+        Some(actor)
+    }
+
+    fn metric_rank(&mut self, team: &Team) -> Option<[f64; 2]> {
+        if !self.metric_bounds { return None; }
+        let mut key = [0; 5];
+        for (slot, (&member, &snap)) in team.members.iter().zip(&team.snaps).enumerate() {
+            key[slot] = self.metric_actor(member, snap)?;
+        }
+        if let Some(&cached) = self.metric_ranks.get(&key) {
+            return Some(cached);
+        }
+        let deck = key.map(|id| self.programs_by_id[id].clone());
+        // On one deterministic chart, a settled section below the incumbent's
+        // weakest ratio rules out the entire formation, even before later sections play.
+        let minimum = self.floor_rank.filter(|_| self.charts.len() == 1 && !self.charts[0].luck)
+            .map(|floor| (floor[0], self.plan.references[0].metrics));
         let mut ranges = [0.0; 3];
         for (index, chart) in self.charts.iter().enumerate() {
-            let cached = if let Some(value) = self.metrics[index].get(&key) {
-                *value
-            } else {
-                let runs = if chart.luck {
-                    self.plan.seeds.as_slice()
-                } else {
-                    &self.plan.seeds[..1]
+            let runs = if chart.luck { self.plan.seeds.as_slice() } else { &self.plan.seeds[..1] };
+            let mut totals = [0_i64; 3];
+            for &seed in runs {
+                let Some(observed) = gekiso::sections::metric_upper(
+                    &self.metric_master, chart, &deck, seed, minimum,
+                ).ok()? else {
+                    let upper = [minimum.unwrap().0.next_down(), f64::INFINITY];
+                    self.cache_metric_rank(key, upper);
+                    return Some(upper);
                 };
-                let mut totals = [0_i64; 3];
-                for &seed in runs {
-                    let observed =
-                        gekiso::sections::metrics(&self.metric_master, chart, &deck, seed).ok()?;
-                    for (total, value) in totals.iter_mut().zip(observed) {
-                        *total += value as i64;
-                    }
+                for (total, value) in totals.iter_mut().zip(observed) {
+                    *total += value as i64;
                 }
-                let value = totals.map(|sum| sum as f64 / runs.len() as f64);
-                let limit = (65536 / self.charts.len()).clamp(128, 32768);
-                if self.metrics[index].len() >= limit {
-                    let first = self.metrics[index].keys().next().cloned().unwrap();
-                    self.metrics[index].remove(&first);
-                }
-                self.metrics[index].insert(key, value);
-                value
-            };
+            }
             for range in 0..3 {
-                ranges[range] +=
-                    (cached[range] + 1.0) / (self.plan.references[index].metrics[range] + 1.0);
+                let mean = totals[range] as f64 / runs.len() as f64;
+                ranges[range] += (mean + 1.0) / (self.plan.references[index].metrics[range] + 1.0);
             }
         }
         for value in &mut ranges {
             *value /= self.charts.len() as f64;
         }
-        Some([
-            ranges.into_iter().fold(f64::INFINITY, f64::min),
-            ranges.iter().sum(),
-        ])
+        let rank = [ranges.into_iter().fold(f64::INFINITY, f64::min), ranges.iter().sum()];
+        self.cache_metric_rank(key, rank);
+        Some(rank)
+    }
+
+    fn cache_metric_rank(&mut self, key: [usize; 5], rank: [f64; 2]) {
+        if self.metric_ranks.len() >= 32768 {
+            if let Some(&first) = self.metric_ranks.keys().next() {
+                self.metric_ranks.remove(&first);
+            }
+        }
+        self.metric_ranks.insert(key, rank);
     }
     fn just_roster_upper(&mut self, members: &[usize]) -> Option<[f64; 2]> {
         if self.plan.opponents.iter().any(Option::is_some) || !self.fields.owner_local() {
@@ -709,10 +721,10 @@ impl<'a, 'b> Wrapper<'a, 'b> {
             .iter()
             .map(|&member| self.metric_actor(member, -1))
             .collect::<Option<Vec<_>>>()?;
+        let actors: Vec<_> = deck.into_iter().map(|id| self.programs_by_id[id].clone()).collect();
         let mut ranges = [0.0; 3];
         for (index, chart) in self.just_ceiling.as_ref()?.iter().enumerate() {
-            let observed =
-                crate::gekiso::sections::metrics(&self.metric_master, chart, &deck, 0).ok()?;
+            let observed = gekiso::sections::metrics(&self.metric_master, chart, &actors, 0).ok()?;
             for range in 0..3 {
                 ranges[range] += (observed[range] as f64 + 1.0)
                     / (self.plan.references[index].metrics[range] + 1.0);
@@ -748,6 +760,9 @@ impl Objective for Wrapper<'_, '_> {
     }
     fn feasible_team(&mut self, team: &Team, power: f64) -> Result<bool, String> {
         self.base.feasible_team(team, power)
+    }
+    fn feasible_assignment_domain(&self, members: &[usize], options: &[Vec<i32>]) -> bool {
+        self.base.feasible_assignment_domain(members, options)
     }
     fn feasible_assignment(
         &self,
@@ -799,6 +814,12 @@ impl Objective for Wrapper<'_, '_> {
         self.program(member, a) == self.program(member, b)
             && self.base.exchange_snap_equivalent(member, a, b)
     }
+    fn product_base(&self) -> Option<f64> {
+        self.base.product_base().filter(|_| self.plan.base_bounds)
+    }
+    fn joint_targets(&mut self, _limit: f64) -> Option<Vec<search::JointTarget>> {
+        self.base.joint_targets(self.plan.pruning_floor())
+    }
     fn bound(&mut self, t: Totals) -> f64 {
         let upper = self.base.bound(t);
         self.bound_key(upper)
@@ -812,6 +833,10 @@ impl Objective for Wrapper<'_, '_> {
     fn prepare_member_domains_at(&mut self, leader: usize, power: &[f64], options: &[Vec<i32>]) {
         self.base.prepare_member_domains_at(leader, power, options);
     }
+    fn early_member_bound(&mut self, members: &[usize], from: usize, _limit: f64) -> Option<f64> {
+        let upper = self.base.early_member_bound(members, from, self.plan.pruning_floor())?;
+        Some(self.bound_key(upper))
+    }
     fn member_bound_at(
         &mut self,
         members: &[usize],
@@ -822,11 +847,11 @@ impl Objective for Wrapper<'_, '_> {
     ) -> Option<f64> {
         let upper = self
             .base
-            .member_bound_at(members, t, left, from, self.plan.floor())?;
+            .member_bound_at(members, t, left, from, self.plan.pruning_floor())?;
         Some(self.bound_key(upper))
     }
     fn prepare_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
-        self.domain_rank = None;
+        self.domain_team = None;
         self.base.prepare_assignment(members, options);
     }
     fn partial_assignment_domains(&self) -> bool {
@@ -837,22 +862,15 @@ impl Objective for Wrapper<'_, '_> {
         members: &[usize],
         options: &[Vec<i32>],
     ) -> Option<Vec<Vec<Vec<i32>>>> {
-        if self.plan.opponents.iter().any(Option::is_some)
-            || !self.fields.owner_local()
-            || self.charts.iter().any(|chart| {
-                crate::gekiso::uses_full_replay(self.env.master, chart, &self.plan.seeds)
-            })
-        {
-            return None;
-        }
+        if !self.metric_bounds || self.inert_snapshots { return None; }
         let mut domains = Vec::new();
         for (&member, choices) in members.iter().zip(options) {
-            let mut groups: Vec<(Option<Performer>, Vec<i32>)> = Vec::new();
+            let mut groups: Vec<(Option<usize>, Vec<i32>)> = Vec::new();
             for &snap in choices {
                 let actor = self.metric_actor(member, snap);
                 if let Some((_, group)) = groups
                     .iter_mut()
-                    .find(|(key, _)| actor.is_some() && key == &actor)
+                    .find(|(key, _)| key == &actor)
                 {
                     group.push(snap);
                 } else {
@@ -869,34 +887,25 @@ impl Objective for Wrapper<'_, '_> {
         options: &[Vec<i32>],
         complete: bool,
     ) {
-        self.domain_rank = None;
-        if complete {
-            let team = Team {
-                members: members.to_vec(),
-                snaps: options.iter().map(|row| row[0]).collect(),
-            };
-            self.domain_rank = self.metric_rank(&team).map(|rank| {
-                [
-                    rank[0],
-                    rank[1],
-                    self.plan.score_ceiling.unwrap_or(f64::INFINITY),
-                ]
-            });
-            if let (Some(upper), Some(floor)) = (self.domain_rank, self.floor_rank) {
-                if upper[0]
-                    .total_cmp(&floor[0])
-                    .then_with(|| upper[1].total_cmp(&floor[1]))
-                    .then_with(|| upper[2].total_cmp(&floor[2]))
-                    .is_le()
-                {
-                    return;
-                }
-            }
-        }
+        self.domain_team = complete.then(|| Team {
+            members: members.to_vec(),
+            snaps: options.iter().map(|row| row[0]).collect(),
+        });
         self.base.prepare_assignment(members, options);
     }
-    fn domain_rank_upper(&mut self) -> Option<[f64; 3]> {
-        self.domain_rank
+    fn cached_domain_rank_upper(&self, members: &[usize], options: &[Vec<i32>]) -> Option<[f64; 3]> {
+        let mut key = [0; 5];
+        for (slot, (&member, row)) in members.iter().zip(options).enumerate() {
+            key[slot] = self.actors.get(&(member, row[0])).copied().flatten()?;
+        }
+        let rank = self.metric_ranks.get(&key)?;
+        Some([rank[0], rank[1], self.plan.score_ceiling.unwrap_or(f64::INFINITY)])
+    }
+    fn domain_rank_upper(&mut self, floor: [f64; 3]) -> Option<[f64; 3]> {
+        let team = self.domain_team.take()?;
+        self.floor_rank = Some(floor);
+        let rank = self.metric_rank(&team)?;
+        Some([rank[0], rank[1], self.plan.score_ceiling.unwrap_or(f64::INFINITY)])
     }
     fn prepare_assignment_power(&mut self, power: f64) {
         self.base.prepare_assignment_power(power);
@@ -911,6 +920,15 @@ impl Objective for Wrapper<'_, '_> {
         let upper = self.base.cheap_assignment_bound(members, t, assigned, from);
         self.bound_key(upper)
     }
+    fn assignment_options(
+        &mut self,
+        members: &[usize],
+        assigned: &[i32],
+        from: usize,
+        _limit: f64,
+    ) -> Option<Vec<i32>> {
+        self.base.assignment_options(members, assigned, from, self.plan.pruning_floor())
+    }
     fn assignment_order_bound(
         &mut self,
         members: &[usize],
@@ -921,7 +939,7 @@ impl Objective for Wrapper<'_, '_> {
     ) -> Option<f64> {
         let upper =
             self.base
-                .assignment_order_bound(members, t, assigned, from, self.plan.floor())?;
+                .assignment_order_bound(members, t, assigned, from, self.plan.pruning_floor())?;
         Some(self.bound_key(upper))
     }
     fn interval(&mut self, team: &Team, t: Totals) -> (f64, f64) {
@@ -929,9 +947,12 @@ impl Objective for Wrapper<'_, '_> {
         (f64::NEG_INFINITY, self.bound_key(upper))
     }
     fn leaf_rank_upper(&mut self, team: &Team, t: Totals) -> Option<[f64; 3]> {
+        let base_upper = self.base.cheap_assignment_bound(&team.members, t, &team.snaps, 5);
+        if base_upper < self.plan.pruning_floor() {
+            return Some([f64::NEG_INFINITY; 3]);
+        }
         let metric = self.metric_rank(team)?;
         let score = self.plan.score_ceiling.unwrap_or(f64::INFINITY);
-        let _ = t;
         Some([metric[0], metric[1], score])
     }
     fn roster_rank_upper(&mut self, members: &[usize]) -> Option<[f64; 3]> {
@@ -1037,6 +1058,10 @@ impl Wrapper<'_, '_> {
                 self.plan.opponents[index].is_some(),
                 gekiso::replay_random(&self.plan.full_master, chart, &deck),
             );
+            if self.plan.minimum_window.zip(summary.window).is_some_and(|(policy, window)| !policy.allows(&window)) {
+                self.replay = None;
+                return Ok(Some(Exact { key: f64::NEG_INFINITY, detail: Value::Null }));
+            }
             let scores: Vec<_> = (0..120)
                 .map(|order| {
                     rows.iter()
@@ -1066,7 +1091,8 @@ impl Drop for Wrapper<'_, '_> {
         self.plan.reuse.replace(Some(Reuse {
             actor_ids: std::mem::take(&mut self.actor_ids),
             actors: std::mem::take(&mut self.actors),
-            metrics: std::mem::take(&mut self.metrics),
+            metric_ranks: std::mem::take(&mut self.metric_ranks),
+            programs_by_id: std::mem::take(&mut self.programs_by_id),
             ceilings: std::mem::take(&mut self.just_ceil_cache),
             scores: std::mem::take(&mut self.scores),
             replay: self.replay.take(),

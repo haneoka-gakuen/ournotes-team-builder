@@ -63,6 +63,9 @@ pub trait Objective {
     fn filter_permutation_invariant(&self) -> bool {
         !self.has_team_filter()
     }
+    fn feasible_assignment_domain(&self, _members: &[usize], _options: &[Vec<i32>]) -> bool {
+        true
+    }
     fn feasible_assignment(
         &self,
         _members: &[usize],
@@ -169,6 +172,10 @@ pub trait Objective {
     /// so increasing the total power cannot reduce their score.
     fn snap_program_class(&mut self, _member: usize, _snap: i32) -> Option<(u32, u8)> {
         None
+    }
+    /// Equivalent programs must also agree on every formation filter.
+    fn filter_preserves_snapshot_programs(&self) -> bool {
+        false
     }
     fn preserve_snap_options(&self) -> bool {
         false
@@ -330,7 +337,8 @@ pub trait Objective {
     fn ranked_bounds(&self)->bool {false}
     fn leaf_rank_ties(&self) -> bool { false }
     fn roster_rank_upper(&mut self, _members:&[usize]) -> Option<[f64;3]> {None}
-    fn domain_rank_upper(&mut self) -> Option<[f64;3]> {None}
+    fn cached_domain_rank_upper(&self, _members: &[usize], _options: &[Vec<i32>]) -> Option<[f64; 3]> { None }
+    fn domain_rank_upper(&mut self, _floor: [f64; 3]) -> Option<[f64; 3]> { None }
     fn interval(&mut self, team: &Team, totals: Totals) -> (f64, f64);
     fn exact(&mut self, team: &Team, power: f64, slot_powers: &[f64]) -> Result<Exact, String>;
     /// A missing value stops the search and leaves this team unexplored.
@@ -544,6 +552,11 @@ impl Tables {
         }
     }
 }
+struct AssignmentDomainCaps {
+    groups: Vec<Vec<[f64; 3]>>,
+    suffix: [[f64; 3]; 6],
+}
+
 struct Assignment {
     team: Vec<usize>,
     set_key: String,
@@ -3198,27 +3211,58 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             ..Totals::default()
         };
         if let Some(domains) = self.input.objective.assignment_domains(&a.team, &a.options) {
-            return self.snap_domains(&mut a, &domains, 0, &mut Vec::new(), totals, false);
+            return self.walk_partitioned_domains(&mut a, &domains, totals, false);
         }
         self.walk_domain(&mut a, totals)
     }
-    fn snap_domains<'d>(
+    fn walk_partitioned_domains(
         &mut self,
         a: &mut Assignment,
-        domains: &'d [Vec<Vec<i32>>],
-        slot: usize,
-        selected: &mut Vec<&'d Vec<i32>>,
+        domains: &[Vec<Vec<i32>>],
         totals: Totals,
         refined: bool,
     ) -> Result<(), String> {
+        let caps = self.input.objective.ranked_bounds().then(|| {
+            let groups: Vec<Vec<[f64; 3]>> = domains.iter().zip(&a.team).map(|(groups, &member)| {
+                groups.iter().map(|choices| {
+                    choices.iter().fold([f64::NEG_INFINITY; 3], |[power, skill, bonus], &snap| {
+                        let column = if snap < 0 { self.width - 1 } else { snap as usize };
+                        let index = member * self.width + column;
+                        let snap_bonus = if snap < 0 { 0.0 } else { self.snap_bonus[snap as usize] };
+                        [power.max(self.snap_power[index]), skill.max(self.skill[index]), bonus.max(snap_bonus)]
+                    })
+                }).collect()
+            }).collect();
+            let mut suffix = [[0.0; 3]; 6];
+            for slot in (0..5).rev() {
+                suffix[slot] = std::array::from_fn(|i| {
+                    let peak = groups[slot].iter().map(|row| row[i]).fold(f64::NEG_INFINITY, f64::max);
+                    (suffix[slot + 1][i] + peak).next_up()
+                });
+            }
+            AssignmentDomainCaps { groups, suffix }
+        });
+        self.snap_domains(a, domains, &mut Vec::new(), totals, refined, caps.as_ref())
+    }
+
+    fn snap_domains(
+        &mut self,
+        a: &mut Assignment,
+        domains: &[Vec<Vec<i32>>],
+        selected: &mut Vec<usize>,
+        totals: Totals,
+        refined: bool,
+        caps: Option<&AssignmentDomainCaps>,
+    ) -> Result<(), String> {
+        let slot = selected.len();
         if self.visit_expired() {
             self.timed_out = true;
             self.unexplored = f64::INFINITY;
             return Ok(());
         }
         if slot == 0 && domains.iter().all(|row| row.len() == 1) {
-            let mut selected = domains.iter().map(|row| &row[0]).collect();
-            return self.snap_domains(a, domains, domains.len(), &mut selected, totals, refined);
+            let mut selected = vec![0; domains.len()];
+            return self.snap_domains(a, domains, &mut selected, totals, refined, caps);
         }
         if slot > 0 {
             self.stats.snap_nodes += 1;
@@ -3226,16 +3270,33 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 self.report_pending();
             }
         }
+        if let Some(caps) = caps.filter(|_| slot > 0) {
+            // This bound ignores conflicts between snapshots, so it also
+            // covers every assignment beneath a partially chosen domain.
+            let mut upper = caps.suffix[slot];
+            for (i, &group) in selected.iter().enumerate() {
+                let cap = caps.groups[i][group];
+                upper = std::array::from_fn(|j| (upper[j] + cap[j]).next_up());
+            }
+            let upper = self.input.objective.bound(Totals {
+                power: (totals.power + upper[0]).next_up(),
+                skill: (totals.skill + upper[1]).next_up(),
+                bonus: (totals.bonus + upper[2]).next_up(),
+                ..totals
+            });
+            if upper < self.assignment_limit(a) { return Ok(()); }
+        }
         if slot > 0 && (slot == domains.len() || if refined { self.input.objective.partial_refined_assignment_domains() } else { self.input.objective.partial_assignment_domains() }) {
             let mut fixed = [-1; 5];
-            for (index, domain) in selected.iter().enumerate() {
+            for (index, &selected) in selected.iter().enumerate() {
+                let domain = &domains[index][selected];
                 if domain.len() == 1 && domain[0] >= 0 {
                     fixed[index] = domain[0];
                 }
             }
             for index in 0..a.options.len() {
                 if index < selected.len() {
-                    a.options[index].clone_from(selected[index]);
+                    a.options[index].clone_from(&domains[index][selected[index]]);
                 } else {
                     a.options[index].clear();
                     a.options[index].extend(domains[index].iter().flatten().copied());
@@ -3253,6 +3314,17 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             }) {
                 return Ok(());
             }
+            if self.team_filter && !self.input.objective.feasible_assignment_domain(&a.team, &a.options) {
+                return Ok(());
+            }
+            if slot == domains.len() && self.input.objective.ranked_bounds() {
+                if let (Some(floor), Some(upper)) = (
+                    self.rank_limit(),
+                    self.input.objective.cached_domain_rank_upper(&a.team, &a.options),
+                ) {
+                    if self.rank_pruned(upper, floor) { return Ok(()); }
+                }
+            }
             for (index, (&member, choices)) in a.team.iter().zip(&a.options).enumerate() {
                 let (mut power, mut weight, mut bonus) =
                     (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -3266,6 +3338,27 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 a.max_weight[index] = weight;
                 a.max_bonus[index] = bonus;
             }
+            let optimistic = Totals {
+                power: a
+                    .max_power
+                    .iter()
+                    .fold(totals.power, |sum, &value| (sum + value).next_up()),
+                skill: a
+                    .max_weight
+                    .iter()
+                    .fold(totals.skill, |sum, &value| (sum + value).next_up()),
+                skill_low: 0.0,
+                bonus: a
+                    .max_bonus
+                    .iter()
+                    .fold(0.0, |sum, &value| (sum + value).next_up())
+                    .min(self.snap_bonus_top5.next_up())
+                    + totals.bonus,
+            };
+            let limit = self.assignment_limit(a);
+            if self.input.objective.ranked_bounds() && self.input.objective.bound(optimistic) < limit {
+                return Ok(());
+            }
             a.assigned.fill(-1);
             self.input.objective.prepare_assignment_domain(
                 &a.team,
@@ -3276,68 +3369,59 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 self.interrupt_evaluation();
                 return Ok(());
             }
-            if let Some(floor)=self.input.objective.ranked_bounds().then(||self.rank_limit()).flatten() {
-                if let Some(upper)=self.input.objective.domain_rank_upper() {
-                    if self.rank_pruned(upper,floor) {return Ok(());}
+            if self.team_filter && !self.input.objective.feasible_assignment(&a.team, &a.assigned, 0, &a.options) {
+                return Ok(());
+            }
+            if !self.input.objective.ranked_bounds() || slot != domains.len() {
+                let order_limit = self.assignment_necessary_limit(a);
+                let bound = self.input.objective.assignment_order_bound(
+                    &a.team,
+                    optimistic,
+                    &a.assigned,
+                    0,
+                    order_limit,
+                );
+                if !self.input.objective.retain_budget_bound() && self.expired() {
+                    self.interrupt_evaluation();
+                    return Ok(());
                 }
-            }
-            let order_limit = self.assignment_necessary_limit(a);
-            let bound = self.input.objective.assignment_order_bound(
-                &a.team,
-                Totals {
-                    power: a
-                        .max_power
-                        .iter()
-                        .fold(totals.power, |sum, &value| (sum + value).next_up()),
-                    skill: a
-                        .max_weight
-                        .iter()
-                        .fold(totals.skill, |sum, &value| (sum + value).next_up()),
-                    skill_low: 0.0,
-                    bonus: a
-                        .max_bonus
-                        .iter()
-                        .fold(0.0, |sum, &value| (sum + value).next_up())
-                        .min(self.snap_bonus_top5.next_up())
-                        + totals.bonus,
-                },
-                &a.assigned,
-                0,
-                order_limit,
-            );
-            if !self.input.objective.retain_budget_bound() && self.expired() {
-                self.interrupt_evaluation();
-                return Ok(());
-            }
-            if bound.is_some_and(|upper| {
-                upper < self.assignment_limit(a) || self.cannot_improve_set(a, upper)
-            }) {
-                return Ok(());
+                if bound.is_some_and(|upper| {
+                    upper < self.assignment_limit(a) || self.cannot_improve_set(a, upper)
+                }) {
+                    return Ok(());
+                }
             }
             if slot == domains.len() {
                 if let Some(refined) = self.input.objective.refine_assignment_domains(&a.team, &a.options) {
-                    return self.snap_domains(a, &refined, 0, &mut Vec::new(), totals, true);
+                    return self.walk_partitioned_domains(a, &refined, totals, true);
                 }
                 let upper = self.remaining_bound(a, 0, totals);
+                if !self.input.objective.retain_budget_bound() && self.expired() {
+                    self.interrupt_evaluation();
+                    return Ok(());
+                }
                 if upper < self.assignment_limit(a) || self.cannot_improve_set(a, upper) {
                     return Ok(());
+                }
+                if let Some(floor) = self.input.objective.ranked_bounds().then(|| self.rank_limit()).flatten() {
+                    if let Some(upper) = self.input.objective.domain_rank_upper(floor) {
+                        if self.rank_pruned(upper, floor) { return Ok(()); }
+                    }
                 }
                 return self.walk_domain(a, totals);
             }
         }
         if slot < domains.len() {
-            for domain in &domains[slot] {
-                if domain.len() == 1
-                    && domain[0] >= 0
-                    && (a.used[domain[0] as usize]
-                        || selected
-                            .iter()
-                            .any(|old| old.len() == 1 && old[0] == domain[0]))
+            for (group, domain) in domains[slot].iter().enumerate() {
+                if domain.len() == 1 && domain[0] >= 0
+                    && (a.used[domain[0] as usize] || selected.iter().enumerate().any(|(i, &group)| {
+                        domains[i][group].as_slice() == domain.as_slice()
+                    }))
                 {
                     continue;
                 }
-                selected.push(domain);
-                self.snap_domains(a, domains, slot + 1, selected, totals, refined)?;
+                selected.push(group);
+                self.snap_domains(a, domains, selected, totals, refined, caps)?;
                 selected.pop();
             }
         }
@@ -3417,7 +3501,8 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         self.snap_walk(a, 0, totals)
     }
     fn program_assignments(&mut self, a: &Assignment, base: Totals) -> Option<ProgramAssignments> {
-        if self.team_filter || self.any_snap_bonus || !a.required_snaps.is_empty()
+        if self.team_filter && !self.input.objective.filter_preserves_snapshot_programs()
+            || self.any_snap_bonus || !a.required_snaps.is_empty()
             || self.input.constraints.skill_roles.is_some() || self.input.disable_snap_dominance
             || a.options.iter().all(|row| row.len() <= 1)
             || !(0.0..=i32::MAX as f64).contains(&base.power)

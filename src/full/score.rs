@@ -407,7 +407,7 @@ impl<'a> Calculator<'a> {
         Ok(core::floor_i32(z))
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NoteCommand {
     pub time: i32,
     pub life: i32,
@@ -505,11 +505,45 @@ impl<T> IndexMut<usize> for Chunks<T> {
         &mut Rc::make_mut(&mut self.groups[index / CHUNKS_PER_GROUP])[index % CHUNKS_PER_GROUP]
     }
 }
+pub(crate) struct SharedScoreNotes {
+    notes: Vec<NoteCommand>,
+    input_indices: Vec<usize>,
+    frame_offsets: Vec<usize>,
+}
+
+impl SharedScoreNotes {
+    pub(crate) fn new(notes: &[NoteCommand], calculator: &Calculator<'_>, max_frame: usize) -> Self {
+        let mut ordered: Vec<_> = notes.iter().enumerate().filter_map(|(index, note)| {
+            if calculator.zero_note(note.op, note.score_type) { return None; }
+            let frame = (core::frame(note.time) as usize).min(max_frame - 1);
+            Some((frame, index))
+        }).collect();
+        ordered.sort_unstable();
+        let mut frame_offsets = vec![0; max_frame + 1];
+        for &(frame, _) in &ordered { frame_offsets[frame + 1] += 1; }
+        for frame in 1..frame_offsets.len() { frame_offsets[frame] += frame_offsets[frame - 1]; }
+        Self {
+            notes: ordered.iter().map(|&(_, index)| notes[index].clone()).collect(),
+            input_indices: ordered.into_iter().map(|(_, index)| index).collect(),
+            frame_offsets,
+        }
+    }
+
+    fn visible(&self, frame: usize, delivered: usize) -> &[NoteCommand] {
+        let start = self.frame_offsets[frame];
+        let end = self.frame_offsets[frame + 1];
+        let count = self.input_indices[start..end].partition_point(|&index| index < delivered);
+        &self.notes[start..start + count]
+    }
+}
+
 #[derive(Clone)]
 pub struct Incremental<'a> {
     pub calculator: Calculator<'a>,
     pub max_frame: usize,
     notes: Chunks<FrameBucket<NoteCommand>>,
+    shared_notes: Option<Rc<SharedScoreNotes>>,
+    delivered_notes: usize,
     note_scores: Chunks<i32>,
     factors: Chunks<FrameBucket<FactorCommand>>,
     factor_order: Vec<usize>,
@@ -535,6 +569,8 @@ impl<'a> Incremental<'a> {
             calculator,
             max_frame,
             notes: Chunks::new(max_frame),
+            shared_notes: None,
+            delivered_notes: 0,
             note_scores: Chunks::new(max_frame),
             factors: Chunks::new(max_frame),
             factor_order: Vec::new(),
@@ -553,10 +589,17 @@ impl<'a> Incremental<'a> {
             rank_bonus: 0,
         }
     }
+    pub(crate) fn use_shared_notes(&mut self, notes: Rc<SharedScoreNotes>) {
+        if self.shared_notes.is_none() {
+            debug_assert_eq!(self.delivered_notes, 0);
+            self.notes = Chunks::new(0);
+        }
+        self.shared_notes = Some(notes);
+    }
     /// Start another independent factor observation on the same chart. Only the
     /// occupied frames were written; retain their allocations across seed draws.
     pub(crate) fn reset_factor_observations(&mut self) {
-        debug_assert!(self.calculator.factors_only && self.replay.is_none());
+        debug_assert!(self.calculator.factors_only && self.replay.is_none() && self.shared_notes.is_none());
         debug_assert!(self.fixed.is_empty() && self.pending_fixed.is_none() && self.score == 0);
         for (chunk, occupied) in self.occupied.iter_mut().enumerate() {
             let mut frames = std::mem::take(occupied);
@@ -617,6 +660,16 @@ impl<'a> Incremental<'a> {
             .filter(|command| command.luck != 0)
             .count()
     }
+    pub(crate) fn needs_score_barrier(&self, write_time: i32, read_time: i32) -> bool {
+        let write = (core::frame(write_time) as usize).min(self.max_frame - 1);
+        let read = (core::frame(read_time).max(0) as usize).min(self.max_frame - 1);
+        write <= read
+    }
+
+    pub(crate) fn has_pending_fixed_score(&self) -> bool {
+        self.pending_fixed.is_some()
+    }
+
     fn file(&mut self, time: i32) -> usize {
         let frame = (core::frame(time) as usize).min(self.max_frame - 1);
         self.last_command = self.last_command.max(frame as i32);
@@ -650,9 +703,13 @@ impl<'a> Incremental<'a> {
         }
         if !self.record_only {
             let frame = self.file(time);
+            let shared = self.shared_notes.is_some();
+            self.delivered_notes += usize::from(shared);
             if !self.calculator.zero_note(op, score_type) {
                 self.mark(frame);
-                Rc::make_mut(&mut self.notes[frame / FRAMES_PER_CHUNK])[frame % FRAMES_PER_CHUNK].push(note);
+                if !shared {
+                    Rc::make_mut(&mut self.notes[frame / FRAMES_PER_CHUNK])[frame % FRAMES_PER_CHUNK].push(note);
+                }
             }
         }
     }
@@ -778,7 +835,11 @@ impl<'a> Incremental<'a> {
     ) -> Result<(), String> {
         let chunk = frame / FRAMES_PER_CHUNK;
         let at = frame % FRAMES_PER_CHUNK;
-        let (fl, nl) = (&self.factors[chunk][at], &self.notes[chunk][at]);
+        let fl = &self.factors[chunk][at];
+        let nl = self.shared_notes.as_ref().map_or_else(
+            || &self.notes[chunk][at][..],
+            |notes| notes.visible(frame, self.delivered_notes),
+        );
         if fl.is_empty() && nl.len() <= 1 {
             if let Some(note) = nl.first() {
                 let count = if self.calculator.factors_only { 0 } else { self.calculator.combo_for(note, combo) };

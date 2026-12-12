@@ -209,19 +209,38 @@ impl SharedSamples {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 struct ScoreTape {
     bytes: Vec<u8>,
     offsets: Vec<usize>,
     factor_times: Vec<i32>,
     base: i32,
     living_through: i32,
+    life_changes: Vec<(usize, [i32; 4])>,
     combos: Arc<crate::full::score::CachedCombos>,
+    combo_barriers: Vec<usize>,
+    notes: Vec<crate::full::score::NoteCommand>,
+    inputs: Vec<(usize, usize)>,
 }
+impl std::hash::Hash for ScoreTape {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // The note index and combo barriers are derived from the trace.
+        self.bytes.hash(state);
+        self.offsets.hash(state);
+        self.factor_times.hash(state);
+        self.base.hash(state);
+        self.living_through.hash(state);
+        self.combos.hash(state);
+    }
+}
+
 impl ScoreTape {
     fn new(trace: &[ReplayCommand], chart: &Chart, base: i32, shared_combos: Option<&Arc<crate::full::score::CachedCombos>>) -> Self {
         let mut bytes = Vec::with_capacity(chart.notes.len().saturating_mul(12));
         let mut factor_times = Vec::new();
+        let share_notes = !chart.luck && chart.setup.missions.as_slice() == [3, 3, 3];
+        let mut notes = if share_notes { Vec::with_capacity(chart.notes.len()) } else { Vec::new() };
+        let mut inputs = Vec::new();
         let mut frame = 0;
         let mut living_through = i32::MIN;
         let mut offsets = vec![usize::MAX; chart.full.events.len()];
@@ -230,6 +249,7 @@ impl ScoreTape {
         events.sort_unstable();
         let mut event = 0;
         let mut life = [base; 4];
+        let mut life_changes = Vec::new();
         let put = |bytes: &mut Vec<u8>, value: i32| bytes.extend_from_slice(&value.to_le_bytes());
         let mut at = 0;
         while at < trace.len() {
@@ -263,10 +283,12 @@ impl ScoreTape {
                 ReplayCommand::Input(input) => {
                     if !input.is_empty() {
                         bytes.push(0);
+                        if share_notes { inputs.push((frame, bytes.len())); }
                         bytes.extend(input.iter().map(|note| note.judgement as u8));
                     }
                 }
                 ReplayCommand::Note(note) => {
+                    if share_notes { notes.push(note.clone()); }
                     if note.life > 0 { living_through = living_through.max(note.time); }
                     bytes.push(1);
                     put(&mut bytes, note.id);
@@ -284,7 +306,7 @@ impl ScoreTape {
                     }
                 }
                 ReplayCommand::Factor(c) => {
-                    if chart.luck && (c.note != 0 || c.combo != 0 || c.judge != 0) {
+                    if c.note != 0 || c.combo != 0 || c.judge != 0 {
                         factor_times.push(c.time);
                     }
                     bytes.push(2);
@@ -301,7 +323,14 @@ impl ScoreTape {
                     }
                 }
                 ReplayCommand::Calculate(time) => {
-                    if chart.play.frames.get(frame).is_some_and(|row| row.time_ms == *time) {
+                    // A placement award reads the two explicit score snapshots
+                    // immediately before its command.
+                    if matches!(trace.get(at), Some(ReplayCommand::Rank(..)))
+                        || matches!(trace.get(at..at + 2), Some([ReplayCommand::Calculate(_), ReplayCommand::Rank(..)]))
+                    {
+                        bytes.push(9);
+                        put(&mut bytes, *time);
+                    } else if chart.play.frames.get(frame).is_some_and(|row| row.time_ms == *time) {
                         bytes.push(5);
                     } else if frame > 0 && chart.play.frames[frame - 1].time_ms == *time {
                         bytes.push(6);
@@ -346,6 +375,7 @@ impl ScoreTape {
                             put(&mut bytes, value);
                         }
                     }
+                    if share_notes && values != life { life_changes.push((frame, values)); }
                     life = values;
                     frame += 1;
                 }
@@ -366,7 +396,12 @@ impl ScoreTape {
         };
         factor_times.sort_unstable();
         factor_times.dedup();
-        Self { bytes, offsets, factor_times, base, living_through, combos }
+        let mut combo_barriers: Vec<_> = combos.changes.iter().flat_map(|row| {
+            row.iter().skip(1).map(|&(input, _)| input)
+        }).collect();
+        combo_barriers.sort_unstable();
+        combo_barriers.dedup();
+        Self { bytes, offsets, factor_times, base, living_through, life_changes, combos, combo_barriers, notes, inputs }
     }
     fn compile_combos(trace: &[ReplayCommand], chart: &Chart) -> Arc<crate::full::score::CachedCombos> {
         let mut delivered = Vec::with_capacity(chart.full.notes.len());
@@ -468,7 +503,10 @@ impl ScoreTape {
         let bytes = std::mem::size_of::<Self>()
             + self.bytes.capacity()
             + self.factor_times.capacity() * std::mem::size_of::<i32>()
-            + self.offsets.capacity() * std::mem::size_of::<usize>();
+            + (self.offsets.capacity() + self.combo_barriers.capacity()) * std::mem::size_of::<usize>()
+            + self.notes.capacity() * std::mem::size_of::<crate::full::score::NoteCommand>()
+            + self.inputs.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.life_changes.capacity() * std::mem::size_of::<(usize, [i32; 4])>();
         if !combos.insert(Arc::as_ptr(&self.combos)) { return bytes; }
         bytes + std::mem::size_of::<crate::full::score::CachedCombos>()
             + self.combos.values.capacity() * std::mem::size_of::<i32>()
@@ -509,6 +547,7 @@ pub(super) struct Cache {
     projection_inputs: Option<Arc<upper::ProjectionInputs>>,
     sampled_inputs: SharedSamples,
     measured_ordinary: Option<MeasuredOrdinary>,
+    independent_ordinary: IndependentOrdinaryCache,
     pub(super) converter_frames: Option<((i32, bool), Arc<[crate::full::model::ConverterFrame]>)>,
 }
 pub(super) fn just_context(master: &Master, chart: &Chart, deck: &[Performer]) -> Option<Context> {
@@ -666,6 +705,7 @@ fn views(master: &Master, chart: &Chart) -> (Arc<Master>, Arc<Master>) {
                 })
                 .collect(),
         );
+        cache.independent_ordinary = IndependentOrdinaryCache::default();
         cache.views = Some(Views {
             tables,
             _master: master.clone(),
@@ -2011,6 +2051,12 @@ fn context<'a>(
 
 type OrdinaryTape = Arc<Vec<(usize, FactorCommand)>>;
 type OrdinaryOrders = [Option<OrdinaryTape>; 120];
+#[derive(Default)]
+struct IndependentOrdinaryCache {
+    inputs: Vec<u8>,
+    tapes: HashMap<(Performer, usize), OrdinaryTape>,
+}
+
 struct MeasuredOrdinary {
     input: Arc<ScoreTape>,
     deck: Vec<Performer>,
@@ -2027,6 +2073,144 @@ fn take_measured_ordinary(chart: &Chart, deck: &[Performer], orders: &[usize], i
     }
     std::array::from_fn(|_| None)
 }
+// Ordinary score effects read the recorded LIFE and judgement inputs of
+// their own actor. The factor commands still use the original SCORE replay.
+fn independent_ordinary_orders(
+    master: &Master,
+    chart: &Chart,
+    deck: &[Performer],
+    draw: &ScoreTape,
+    orders: &[usize],
+    generation: u64,
+) -> Result<Option<OrdinaryOrders>, String> {
+    if chart.luck || chart.setup.missions.as_slice() != [3, 3, 3]
+        || orders.len() < 16 || chart.full.events.len() != 5
+    {
+        return Ok(None);
+    }
+    let local_group = |group| {
+        group == 0 || master.condition_sets.get(&group).is_some_and(|sets| {
+            sets.iter().flatten().all(|id| {
+                master.conditions.get(id).is_some_and(|condition|
+                    matches!(condition.kind, 0 | 1000 | 1010 | 1020 | 1030 | 1040 | 2000 | 2001 | 4010 | 5000 | 5020))
+            })
+        })
+    };
+    let local = |row: &SkillEffect| {
+        matches!(row.kind, 2000..=2005 | 15000)
+            && local_group(row.trigger_group) && local_group(row.condition_group)
+            && local_group(row.release_group) && local_group(row.reset_group)
+    };
+    for actor in deck {
+        if let Some((id, level)) = actor.live_skill {
+            if !master.live_skills.get(&id).is_some_and(|rows|
+                rows.iter().filter(|row| row.level == level).all(local))
+            {
+                return Ok(None);
+            }
+        }
+        for &(id, level) in &actor.support_skills {
+            if !master.support_skills.get(&id).is_some_and(|rows|
+                rows.iter().filter(|row| row.level == level).all(local))
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let mut events = [None; 5];
+    for &(event, time) in &chart.full.events {
+        let Some(entry) = events.get_mut(event) else { return Ok(None); };
+        if entry.replace(time).is_some() { return Ok(None); }
+    }
+    let mut pairs = [[false; 5]; 5];
+    for &order in orders {
+        for (event, &actor) in live::orders()[order].iter().enumerate() {
+            pairs[actor][event] = true;
+        }
+    }
+    let mut fingerprint = draw.base.to_le_bytes().to_vec();
+    fingerprint.extend_from_slice(&(draw.inputs.len() as u32).to_le_bytes());
+    let mut inputs: Vec<Vec<crate::full::play::JudgedNote>> = vec![Vec::new(); chart.play.frames.len()];
+    for &(frame, offset) in &draw.inputs {
+        let inputs_at_frame = &chart.play.frames[frame].judged;
+        fingerprint.extend_from_slice(&(frame as u32).to_le_bytes());
+        fingerprint.extend_from_slice(&draw.bytes[offset..offset + inputs_at_frame.len()]);
+        inputs[frame] = inputs_at_frame.iter().enumerate().map(|(index, note)| {
+            crate::full::play::JudgedNote {
+                judgement: i32::from(draw.bytes[offset + index]),
+                ..*note
+            }
+        }).collect();
+    }
+    let initial = [(draw.base, draw.base); 2];
+    let mut life = vec![initial; chart.play.frames.len()];
+    for (index, &(frame, values)) in draw.life_changes.iter().enumerate() {
+        let through = draw.life_changes.get(index + 1).map_or(life.len(), |&(next, _)| next);
+        life[frame..through].fill([(values[0], values[1]), (values[2], values[3])]);
+        fingerprint.extend_from_slice(&(frame as u32).to_le_bytes());
+        for value in values { fingerprint.extend_from_slice(&value.to_le_bytes()); }
+    }
+    let mut actors: [[Option<OrdinaryTape>; 5]; 5] = std::array::from_fn(|_| std::array::from_fn(|_| None));
+    for (slot, actor) in deck.iter().enumerate() {
+        for (event, time) in events.into_iter().enumerate() {
+            if !pairs[slot][event] { continue; }
+            let key = (actor.clone(), event);
+            if let Some(tape) = {
+                let cache = chart.factored.lock().unwrap();
+                let cache = &cache.independent_ordinary;
+                (cache.inputs == fingerprint).then(|| cache.tapes.get(&key).cloned()).flatten()
+            } {
+                actors[slot][event] = Some(tape);
+                continue;
+            }
+            let mut model = Model::with_prepared_notes(
+                master, std::slice::from_ref(actor), chart.prepared_notes(),
+                &[(0, time.unwrap())], chart.params(), None, (0, false, None),
+            )?;
+            if !model.sparse_score_frames() { return Ok(None); }
+            model.score.score.record_only = true;
+            model.score.score.replay = Some(Vec::new());
+            let mut wake = i32::MIN;
+            let mut previous_life = initial;
+            let mut tape = Vec::new();
+            for (index, (frame, judged)) in chart.play.frames.iter().zip(&inputs).enumerate() {
+                if frame.time_ms < wake && judged.is_empty() && life[index] == previous_life { continue; }
+                if generation != crate::cancellation_generation() { return Err("cancelled".into()); }
+                model.life.freeze_frame(life[index]);
+                model.count_frame(frame.time_ms, judged, chart.play.dt[index])?;
+                previous_life = life[index];
+                wake = model.next_score_frame(frame.time_ms);
+                for command in model.score.score.replay.as_mut().unwrap().drain(..) {
+                    if let ReplayCommand::Factor(command) = command {
+                        tape.push((index, command));
+                    }
+                }
+            }
+            let tape = Arc::new(tape);
+            actors[slot][event] = Some(Arc::clone(&tape));
+            let mut cache = chart.factored.lock().unwrap();
+            let cache = &mut cache.independent_ordinary;
+            if cache.inputs != fingerprint || cache.tapes.len() >= 128 {
+                cache.inputs.clone_from(&fingerprint);
+                cache.tapes.clear();
+            }
+            cache.tapes.insert(key, tape);
+        }
+    }
+    let mut result = std::array::from_fn(|_| None);
+    for &order in orders {
+        let mut merged: Vec<_> = live::orders()[order].iter().enumerate()
+            .flat_map(|(event, &actor)| actors[actor][event].as_ref().unwrap().iter().map(move |(frame, command)| {
+                let mut command = command.clone();
+                command.owner = (command.owner + actor as i32 * 100) * 2;
+                (*frame, command)
+            })).collect();
+        merged.sort_by_key(|(frame, _)| *frame);
+        result[order] = Some(Arc::new(merged));
+    }
+    Ok(Some(result))
+}
+
 struct OrdinaryClasses {
     representatives: Vec<usize>,
     sources: [usize; 120],
@@ -2099,6 +2283,7 @@ struct ScoreState<'a> {
     judged: Vec<crate::full::play::JudgedNote>,
     life: [i32; 4],
     last: [i32; 2],
+    pending_calculation: Option<i32>,
     ranges: [f64; 3],
     frame: usize,
     sparse: bool,
@@ -2159,6 +2344,7 @@ struct ScoreTree<'a, 'o> {
     generation: u64,
     ordinary: Option<&'o mut OrdinaryOrders>,
     reuse_ordinary: bool,
+    defer_score: bool,
     observe: Option<&'o dyn Fn(usize, f64) -> bool>,
 }
 impl<'a> ScoreTree<'a, '_> {
@@ -2170,7 +2356,44 @@ impl<'a> ScoreTree<'a, '_> {
         state.ordinary_replay = Some(Arc::clone(tape));
     }
 
+    fn flush_score(
+        score: &mut Incremental<'a>, pending: &mut Option<i32>, last: &mut [i32; 2],
+    ) -> Result<(), String> {
+        if let Some(time) = pending.take() {
+            last[0] = last[1];
+            last[1] = match score.settled_score(time) {
+                Some(value) => value,
+                None => score.calculate(time, &core::Combo::default(), None)?,
+            };
+        }
+        Ok(())
+    }
+
+    fn before_score_command(
+        score: &mut Incremental<'a>, pending: &mut Option<i32>, last: &mut [i32; 2], time: i32,
+    ) -> Result<(), String> {
+        // A backdated command can cause the original scorer to rewind its
+        // float32 factors. Preserve that calculation before appending it.
+        if pending.is_some_and(|previous| score.needs_score_barrier(time, previous)) {
+            Self::flush_score(score, pending, last)?;
+        }
+        Ok(())
+    }
+
     fn calculate(&self, state: &mut ScoreState<'a>, time: i32) -> Result<(), String> {
+        if self.defer_score && !state.score.has_pending_fixed_score() {
+            if state.pending_calculation.is_some_and(|previous| time < previous) {
+                Self::flush_score(&mut state.score, &mut state.pending_calculation, &mut state.last)?;
+            }
+            state.pending_calculation = Some(time);
+            Ok(())
+        } else {
+            self.calculate_now(state, time)
+        }
+    }
+
+    fn calculate_now(&self, state: &mut ScoreState<'a>, time: i32) -> Result<(), String> {
+        Self::flush_score(&mut state.score, &mut state.pending_calculation, &mut state.last)?;
         state.last[0] = state.last[1];
         state.last[1] = match state.score.settled_score(time) {
             Some(score) => score,
@@ -2185,7 +2408,9 @@ impl<'a> ScoreTree<'a, '_> {
         let time = self.chart.play.frames[state.frame].time_ms;
         if let Some(tape) = &state.ordinary_replay {
             while state.ordinary_at < tape.len() && tape[state.ordinary_at].0 == state.frame {
-                state.score.add_factor(tape[state.ordinary_at].1.clone());
+                let command = &tape[state.ordinary_at].1;
+                Self::before_score_command(&mut state.score, &mut state.pending_calculation, &mut state.last, command.time)?;
+                state.score.add_factor(command.clone());
                 state.ordinary_at += 1;
             }
             state.previous_life = state.life;
@@ -2205,6 +2430,7 @@ impl<'a> ScoreTree<'a, '_> {
                 if let ReplayCommand::Factor(mut command) = command {
                     command.owner *= 2;
                     if self.ordinary.is_some() { state.ordinary_record.push((state.frame, command.clone())); }
+                    Self::before_score_command(&mut state.score, &mut state.pending_calculation, &mut state.last, command.time)?;
                     state.score.add_factor(command);
                 }
             }
@@ -2221,7 +2447,11 @@ impl<'a> ScoreTree<'a, '_> {
             match op {
                 0 => {
                     state.judged.clear();
-                    state.score.calculator.combo_input += 1;
+                    let next = state.score.calculator.combo_input + 1;
+                    if state.pending_calculation.is_some() && self.trace.combo_barriers.binary_search(&next).is_ok() {
+                        Self::flush_score(&mut state.score, &mut state.pending_calculation, &mut state.last)?;
+                    }
+                    state.score.calculator.combo_input = next;
                     if self.reuse_ordinary {
                         at += self.chart.play.frames[state.frame].judged.len();
                     } else {
@@ -2242,9 +2472,8 @@ impl<'a> ScoreTree<'a, '_> {
                     let score_type = i32::from(self.trace.bytes[at]);
                     at += 1;
                     let note = &self.chart.full.notes[(id - 1) as usize];
-                    state
-                        .score
-                        .add_note(note.time_ms, life, id, note.op, score_type);
+                    Self::before_score_command(&mut state.score, &mut state.pending_calculation, &mut state.last, note.time_ms)?;
+                    state.score.add_note(note.time_ms, life, id, note.op, score_type);
                 }
                 2 => {
                     let c = FactorCommand {
@@ -2256,11 +2485,16 @@ impl<'a> ScoreTree<'a, '_> {
                         judge: self.trace.i32(&mut at),
                         luck: self.trace.i32(&mut at),
                     };
+                    Self::before_score_command(&mut state.score, &mut state.pending_calculation, &mut state.last, c.time)?;
                     state.score.add_factor(c);
                 }
                 3 => {
                     let time = self.trace.i32(&mut at);
                     self.calculate(state, time)?;
+                }
+                9 => {
+                    let time = self.trace.i32(&mut at);
+                    self.calculate_now(state, time)?;
                 }
                 5 | 6 => {
                     let frame = state.frame - usize::from(op == 6);
@@ -2341,6 +2575,7 @@ impl<'a> ScoreTree<'a, '_> {
         let until = branch.target.map_or(self.trace.bytes.len(), |at| self.trace.offsets[at]);
         self.advance(&mut state, from, until)?;
         if until == self.trace.bytes.len() {
+            Self::flush_score(&mut state.score, &mut state.pending_calculation, &mut state.last)?;
             let tape = (!self.reuse_ordinary && self.ordinary.is_some())
                 .then(|| Arc::new(std::mem::take(&mut state.ordinary_record)));
             return Ok(self.settle_branch(branch, (state.score.score as f64, state.ranges), tape.as_ref(), values));
@@ -2382,11 +2617,18 @@ fn score_orders<'a, const SETTLE: bool>(
         generation: crate::cancellation_generation(),
         ordinary: ordinary_orders,
         reuse_ordinary,
+        defer_score: SETTLE && chart.setup.missions.as_slice() == [3, 3, 3],
         observe,
     };
     let from = if reuse_ordinary || !chart.luck { prefix_end } else { 0 };
+    let share_notes = SETTLE && !draw.notes.is_empty();
     let state = if let Some(prior) = prefix.as_ref().filter(|_| from > 0) {
-        prior.clone()
+        let mut state = prior.clone();
+        if share_notes {
+            let notes = crate::full::score::SharedScoreNotes::new(&draw.notes, &state.score.calculator, state.score.max_frame);
+            state.score.use_shared_notes(std::rc::Rc::new(notes));
+        }
+        state
     } else {
         let params = chart.params();
         let program = if reuse_ordinary {
@@ -2427,6 +2669,10 @@ fn score_orders<'a, const SETTLE: bool>(
         calculator.share_note_memo(note_memo, chart.full.notes.len());
         let mut score = Incremental::new(calculator, params.music_length);
         score.record_only = !SETTLE;
+        if share_notes {
+            let notes = crate::full::score::SharedScoreNotes::new(&draw.notes, &score.calculator, score.max_frame);
+            score.use_shared_notes(std::rc::Rc::new(notes));
+        }
         let mut initial = ScoreState {
             program,
             ordinary_record: Vec::new(),
@@ -2440,6 +2686,7 @@ fn score_orders<'a, const SETTLE: bool>(
             judged: Vec::new(),
             life: [draw.base; 4],
             last: [0; 2],
+            pending_calculation: None,
             ranges: [0.0; 3],
             frame: 0,
             sparse,
@@ -2661,13 +2908,17 @@ fn settle_profiles(
         )?.unwrap();
         let draws = &context.draws;
         let mut scored = HashMap::<*const ScoreTape, Vec<ReplayValue>>::default();
-        let reuse_ordinary = context.shared_inputs && draws.iter().skip(1)
+        let independent = if draws.len() == 1 {
+            independent_ordinary_orders(&ordinary_master, chart, deck, &draws[0], &orders, generation)?
+        } else { None };
+        let independent_replay = independent.is_some();
+        let reuse_ordinary = independent_replay || context.shared_inputs && draws.iter().skip(1)
             .any(|draw| !Arc::ptr_eq(draw, &draws[0]));
-        let mut ordinary_orders = if reuse_ordinary {
+        let mut ordinary_orders = independent.unwrap_or_else(|| if reuse_ordinary {
             take_measured_ordinary(chart, deck, &orders, &draws[0])
         } else {
             std::array::from_fn(|_| None)
-        };
+        });
         let mut sample_prefix = None;
         let prefix_end = if share_group_score && draws[0].ordinary_start() >= 256 {
             let draw = &draws[0];
@@ -2686,7 +2937,9 @@ fn settle_profiles(
             let end = first.ordinary_start();
             if draws.iter().skip(1).all(|draw| draw.shares_prefix(first, end)) { end } else { 0 }
         } else { 0 };
-        let classes = if observe.is_none() && reuse_ordinary && draws.len() >= 8 {
+        let classes = if independent_replay {
+            OrdinaryClasses::new(chart, draws, &orders, &ordinary_orders)?
+        } else if observe.is_none() && reuse_ordinary && draws.len() >= 8 {
             let Some(first) = score_orders::<true>(master, chart, deck, &draws[0], power, ordered,
                 (&ordinary_master, Some(&mut ordinary_orders), &mut note_memo), (0, &mut sample_prefix, None), None)?
             else { return Ok(None); };
@@ -2694,6 +2947,15 @@ fn settle_profiles(
             OrdinaryClasses::new(chart, draws, &orders, &ordinary_orders)?
         } else { None };
         let tail_layout = classes.as_ref().map_or(ordered, OrdinaryClasses::layout);
+        let observe_class = |source, score| {
+            let observe = observe.unwrap();
+            let classes = classes.as_ref().unwrap();
+            orders.iter().filter(|&&order| classes.sources[order] == source)
+                .all(|&order| observe(order, score))
+        };
+        let tail_observer = observe.map(|observe| {
+            if classes.is_some() { &observe_class as &dyn Fn(usize, f64) -> bool } else { observe }
+        });
         #[cfg(not(target_arch = "wasm32"))]
         if observe.is_none() && reuse_ordinary && draws.len() >= 16 && crate::parallel::workers(draws.len()) > 1 {
             let mut seen = HashSet::new();
@@ -2732,7 +2994,7 @@ fn settle_profiles(
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let Some(mut result) = score_orders::<true>(master, chart, deck, draw, power, tail_layout,
                         (&ordinary_master, reuse_ordinary.then_some(&mut ordinary_orders), &mut note_memo),
-                        (prefix_end, score_prefix, share_group_score.then_some(&mut ordinary_template)), observe)? else {
+                        (prefix_end, score_prefix, share_group_score.then_some(&mut ordinary_template)), tail_observer)? else {
                         return Ok(None);
                     };
                     if let Some(classes) = &classes { classes.expand(&orders, &mut result); }

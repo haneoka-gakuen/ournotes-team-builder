@@ -247,6 +247,60 @@ struct Probe {
 
 #[derive(Clone,Copy)]
 struct Span {range:usize,start:i32,end:i32,mask:u8}
+
+struct CoverageBudget {
+    missed: [u32; 3],
+    order: Vec<usize>,
+    duration_possible: bool,
+}
+
+impl CoverageBudget {
+    fn new(policy: Policy, counts: &[[u32; 3]], spans: &[Span]) -> Self {
+        let totals = counts.iter().fold([0; 3], |mut totals, counts| {
+            for (total, count) in totals.iter_mut().zip(counts) {
+                *total += count;
+            }
+            totals
+        });
+        let missed = totals.map(|notes| {
+            if notes == 0 { return 0; }
+            let (mut lo, mut hi) = (1, notes);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if mid as f64 / notes as f64 + 1e-12 >= policy.min_coverage {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            notes - lo
+        });
+        let mut order: Vec<_> = (0..counts.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(counts[i].iter().sum::<u32>()));
+        let mut duration = [0.0; 3];
+        for span in spans {
+            duration[span.range] += (span.end - span.start) as f64;
+        }
+        let required = policy.min_duration_ms.max(policy.min_continuous_ms);
+        let duration_possible = (0..3).all(|range| totals[range] == 0 || duration[range] + 1e-8 >= required);
+        Self { missed, order, duration_possible }
+    }
+
+    fn allows(&self, counts: &[[u32; 3]], mut possible: impl FnMut(usize) -> bool) -> bool {
+        if !self.duration_possible { return false; }
+        let mut missed = self.missed;
+        for &index in &self.order {
+            if !possible(index) {
+                for (remaining, &count) in missed.iter_mut().zip(&counts[index]) {
+                    let Some(left) = remaining.checked_sub(count) else { return false; };
+                    *remaining = left;
+                }
+            }
+        }
+        true
+    }
+}
+
 fn group_phases(probes:&[Probe])->Vec<Probe> {
     let mut phases:Vec<Probe>=Vec::new();
     for &probe in probes {
@@ -272,6 +326,7 @@ pub(crate) struct Prepared {
     phases: Vec<Probe>,
     phase_values: Vec<Vec<f64>>,
     phase_notes:Vec<[u32;3]>,
+    coverage_budget: Option<CoverageBudget>,
     spans:Vec<Span>,
     assignment: Option<Assignment>,
     seeds: Vec<i32>,
@@ -290,6 +345,7 @@ impl Prepared {
 
 struct Assignment {
     members: Vec<usize>,
+    constant_window: Option<bool>,
     best: Vec<[Vec<(i32, f64)>; 5]>,
 }
 
@@ -695,6 +751,7 @@ impl Prepared {
             .collect();
         let mut phase_notes=vec![[0;3];phases.len()];
         if policy.partial {for probe in &probes {let index=phases.iter().position(|phase|same_phase(*phase,*probe)).unwrap();phase_notes[index][probe.range]+=1;}}
+        let coverage_budget = policy.partial.then(|| CoverageBudget::new(policy, &phase_notes, &spans));
         Ok(Self {
             policy,
             minimum,
@@ -707,6 +764,7 @@ impl Prepared {
             phases,
             phase_values,
             phase_notes,
+            coverage_budget,
             spans,
             assignment: None,
             seeds: if seeds.is_empty() {
@@ -730,6 +788,15 @@ impl Prepared {
     }
     pub(crate) fn active(&self) -> bool {
         !self.probes.is_empty()
+    }
+    pub(crate) fn partial(&self) -> bool { self.policy.partial }
+    pub(crate) fn supports_sustained_matching(&self) -> bool {
+        self.profiles.iter().all(|row| !row.dynamic && row.timed == [0; 4]
+            && (0..=i32::MAX / 5).contains(&row.full))
+    }
+    pub(crate) fn sustained_bonus(&self, member: usize, snap: i32) -> u32 {
+        let column = if snap < 0 { self.width - 1 } else { snap as usize };
+        self.profiles[member * self.width + column].full as u32
     }
     pub(crate) fn snap_dominates(&self, member: usize, better: i32, worse: i32) -> bool {
         if better == worse || !self.active() {
@@ -778,11 +845,17 @@ impl Prepared {
     }
     pub(crate) fn pricing_constraints(&self) -> Option<Vec<(f64, &[f64])>> {
         // Unclipped sums remain upper bounds when the cap changes expiration amounts.
-        if self.policy.partial || self.profiles.iter().any(|profile| profile.dynamic) || !self.active() {
+        if self.profiles.iter().any(|profile| profile.dynamic) || !self.active() {
             return None;
         }
         let mut constraints = Vec::<(f64, &[f64])>::new();
-        for (phase, values) in self.phases.iter().zip(&self.phase_values) {
+        for (index, (phase, values)) in self.phases.iter().zip(&self.phase_values).enumerate() {
+            // A phase that would exhaust any range's miss budget is mandatory even in partial mode.
+            if self.coverage_budget.as_ref().is_some_and(|budget| {
+                !self.phase_notes[index].iter().zip(budget.missed).any(|(&notes, missed)| notes > missed)
+            }) {
+                continue;
+            }
             let required = (self.minimum - phase.before.min(phase.after) as f64).next_down();
             if required <= 0.0 { continue; }
             if let Some((previous, _)) = constraints.iter_mut().find(|(_, row)| *row == values.as_slice()) {
@@ -791,18 +864,35 @@ impl Prepared {
         }
         Some(constraints)
     }
+    pub(crate) fn domain_pricing_constraints(
+        &self, members: &[usize], options: &[Vec<i32>],
+    ) -> Option<Vec<(f64, &[f64])>> {
+        let mut constraints = self.pricing_constraints()?;
+        constraints.retain(|&(required, values)| {
+            let minimum = members.iter().zip(options).fold(0.0_f64, |sum, (&member, choices)| {
+                let row = &values[member * self.width..(member + 1) * self.width];
+                let value = choices.iter().map(|&snap| row[if snap < 0 { self.width - 1 } else { snap as usize }])
+                    .fold(f64::INFINITY, f64::min);
+                (sum + value).next_down()
+            });
+            minimum < required
+        });
+        Some(constraints)
+    }
     pub(crate) fn impossible(&self) -> bool {
         self.impossible_with(&Constraints::default())
     }
-    fn partial_possible(&self,possible:&[bool])->bool {
-        (0..3).all(|range| {
-            let notes=self.phase_notes.iter().map(|counts|counts[range]).sum::<u32>();
-            if notes==0 {return true;}
-            let covered=self.phase_notes.iter().zip(possible).filter(|(_,possible)|**possible).map(|(counts,_)|counts[range]).sum::<u32>();
-            let duration=self.spans.iter().filter(|span|span.range==range).map(|span|(span.end-span.start) as f64).sum::<f64>();
-            covered>0 && covered as f64/notes as f64+1e-12>=self.policy.min_coverage
-                && duration+1e-8>=self.policy.min_duration_ms.max(self.policy.min_continuous_ms)
-        })
+    fn bounds_allow(&self, mut possible: impl FnMut(usize) -> bool) -> bool {
+        if let Some(budget) = &self.coverage_budget {
+            budget.allows(&self.phase_notes, possible)
+        } else {
+            (0..self.phases.len()).all(&mut possible)
+        }
+    }
+    fn phase_can_reach(&self, index: usize, upper: f64) -> bool {
+        let phase = self.phases[index];
+        !(upper >= i32::MIN as f64 && upper <= i32::MAX as f64
+            && (phase.before as f64 + upper < self.minimum || phase.after as f64 + upper < self.minimum))
     }
     pub(crate) fn impossible_with(&self, constraints: &Constraints) -> bool {
         if self.phases.is_empty() { return false; }
@@ -878,28 +968,33 @@ impl Prepared {
                     if self.policy.partial {possible.as_mut().unwrap()[index]=false;}else{return true;}
                 }
         }
-        possible.as_ref().is_some_and(|possible|!self.partial_possible(possible))
+        possible.as_ref().is_some_and(|possible| !self.bounds_allow(|index| possible[index]))
     }
     pub(crate) fn prepare_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
         self.assignment = None;
         if members.len() != 5 || options.len() != 5 || self.phases.is_empty() { return; }
+        let mut uniform = true;
         let best = self.phase_values.iter().map(|values| std::array::from_fn(|slot| {
             let mut row: Vec<_> = options[slot].iter().map(|&snap| {
                 let col = if snap < 0 { self.width - 1 } else { snap as usize };
                 (snap, values[members[slot] * self.width + col])
             }).collect();
+            uniform &= row.first().is_some_and(|first| row.iter().all(|entry| entry.1 == first.1));
             let compare = |a: &(i32, f64), b: &(i32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
             if row.len() > 6 { row.select_nth_unstable_by(5, compare); row.truncate(6); }
             row.sort_unstable_by(compare); row
         })).collect();
-        self.assignment = Some(Assignment { members: members.to_vec(), best });
+        let constant_window = uniform.then(|| self.possible(members, &[], 0, options));
+        self.assignment = Some(Assignment { members: members.to_vec(), constant_window, best });
     }
     pub(crate) fn possible_prepared(&self, members: &[usize], assigned: &[i32], from: usize, options: &[Vec<i32>]) -> bool {
         let Some(assignment) = self.assignment.as_ref().filter(|a| a.members == members) else {
             return self.possible(members, assigned, from, options);
         };
-        let mut possible=self.policy.partial.then(||vec![true;self.phases.len()]);
-        for (index,((phase, values), best)) in self.phases.iter().zip(&self.phase_values).zip(&assignment.best).enumerate() {
+        if let Some(possible) = assignment.constant_window { return possible; }
+        self.bounds_allow(|index| {
+            let values = &self.phase_values[index];
+            let best = &assignment.best[index];
             let mut upper = 0.0;
             for (slot, &member) in members.iter().enumerate() {
                 upper += if slot < from {
@@ -910,12 +1005,8 @@ impl Prepared {
                         .map_or(f64::NEG_INFINITY, |(_, value)| *value)
                 };
             }
-            if upper < i32::MIN as f64 || upper > i32::MAX as f64 { continue; }
-            if phase.before as f64 + upper < self.minimum || phase.after as f64 + upper < self.minimum {
-                if self.policy.partial {possible.as_mut().unwrap()[index]=false;}else{return false;}
-            }
-        }
-        possible.as_ref().is_none_or(|possible|self.partial_possible(possible))
+            self.phase_can_reach(index, upper)
+        })
     }
     pub(crate) fn possible(
         &self,
@@ -927,8 +1018,8 @@ impl Prepared {
         if self.phases.is_empty() || options.len() != members.len() {
             return true;
         }
-        let mut possible=self.policy.partial.then(||vec![true;self.phases.len()]);
-        for (index,(phase, values)) in self.phases.iter().zip(&self.phase_values).enumerate() {
+        self.bounds_allow(|index| {
+            let values = &self.phase_values[index];
             let mut upper = 0.0;
             for (slot, &member) in members.iter().enumerate() {
                 let value = |snap: i32| {
@@ -951,16 +1042,8 @@ impl Prepared {
                 };
                 upper += high;
             }
-            if upper < i32::MIN as f64 || upper > i32::MAX as f64 {
-                continue;
-            }
-            if phase.before as f64 + upper < self.minimum
-                || phase.after as f64 + upper < self.minimum
-            {
-                if self.policy.partial {possible.as_mut().unwrap()[index]=false;}else{return false;}
-            }
-        }
-        possible.as_ref().is_none_or(|possible|self.partial_possible(possible))
+            self.phase_can_reach(index, upper)
+        })
     }
     pub(crate) fn allows(
         &mut self,
