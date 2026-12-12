@@ -57,6 +57,11 @@ pub(crate) fn slot_dominates(a: &crate::live::Slot, b: &crate::live::Slot) -> bo
 
 struct Effect {
     values: Vec<f64>,
+    peak: f64,
+    operations: [usize; 3],
+    differences: [usize; 3],
+    sparse: bool,
+    undo: Vec<(i32, usize, usize)>,
     absolute: f64,
     commands: usize,
 }
@@ -71,12 +76,65 @@ struct Basis {
 }
 pub(crate) struct Upper {
     pub(crate) context: Arc<Context>,
+    pub(crate) position_base: f64,
+    pub(crate) ordinary_error: f64,
+    pub(crate) difference_weight: f64,
+    pub(crate) adjustment: f64,
+    pub(crate) peak: f64,
     pub base: f64,
     pub weights: Arc<crate::gekiso_objective::Weights>,
     pub(crate) id: usize,
     lower_base: f64,
     commands: usize,
     absolute: f64,
+}
+impl Upper {
+    /// Charge each activation for the most exposed score block, regardless
+    /// of how non-leaders are seated. The 120 orders put every slot in
+    /// each activation exactly 24 times.
+    pub(crate) fn position_mean(
+        &self, master: &Master, chart: &gekiso::Chart, slots: &[Arc<crate::live::Slot>],
+        power: f64, fixed_grades: bool,
+    ) -> Option<f64> {
+        if !self.position_base.is_finite() { return None; }
+        let mut duration = 0;
+        let mut maximum = 0.0_f64;
+        let mut actions = 0;
+        for slot in slots {
+            if !slot.cumulative.is_empty() { return None; }
+            let mut strength = 0.0_f64;
+            for effect in &slot.effects {
+                if effect.delta < 0 { return None; }
+                if effect.gate.blocks(master.live.life_base)
+                    && effect.gate.blocks(2.0 * master.live.life_base) { continue; }
+                actions += 1;
+                if effect.kind != 2000 { continue; }
+                duration = duration.max(crate::num::window_ms(effect.seconds, slot.extension_ms));
+                strength = (strength + crate::num::f(effect.delta as f64 / 100000.0)).next_up();
+            }
+            maximum = maximum.max(strength);
+        }
+        let events = &chart.full.events;
+        let overlap = events.iter().map(|&(_, t)| events.iter().filter(|&&(_, at)| {
+            at <= t && t.saturating_sub(at) <= duration.saturating_add(80)
+        }).count()).max().unwrap_or(0);
+        if actions > 32 { return None; }
+        let normal = (maximum * overlap as f64).next_up();
+        let peak = (self.peak + normal).next_up();
+        // The score block stores a delta from zero. Below magnitude four
+        // its binary32 addition has absolute error at most 2^-23. The 1%
+        // propagation allowance also keeps the rounded delta in this bin.
+        let difference = if peak <= 4.9 { 2.0 } else { peak };
+        let base = (self.position_base + self.ordinary_error * normal
+            + self.difference_weight * difference
+            + self.adjustment * actions as f64 * peak).next_up();
+        let mean = crate::rewards::position_mean_coefficient(
+            master, chart, &self.weights, slots, base, fixed_grades,
+        )?;
+        let upper = ((power * mean).next_up() * (1.0 + 3e-12)
+            + (chart.notes.len() + 4) as f64).next_up();
+        (upper < i32::MAX as f64).then_some(upper)
+    }
 }
 pub(crate) struct Converter {
     pub(crate) program: usize,
@@ -919,6 +977,7 @@ impl Compiler {
                 )?;
                 let counts_only = actor.live_skill.is_none() && actor.support_skills.is_empty();
                 let sparse = sparse_modifier(master, chart, actor);
+                model.score.score.replay = Some(Vec::new());
                 let mut boundaries = vec![false; chart.play.frames.len()];
                 if sparse {
                     for &(start, end) in &chart.setup.fevers { for time in [start, end] {
@@ -927,6 +986,11 @@ impl Compiler {
                     }}
                 }
                 let mut wake_until = chart.span.0;
+                let mut registered = 0;
+                let mut operations = [0usize; 3];
+                let mut differences = [0usize; 3];
+                let mut range = 0;
+                let mut undo = Vec::new();
                 #[cfg(debug_assertions)]
                 let mut original = counts_only.then(|| model.clone());
                 for (k, &boundary) in boundaries.iter().enumerate().take(chart.span.1).skip(chart.span.0) {
@@ -947,6 +1011,38 @@ impl Compiler {
                     if counts_only { model.count_frame(frame.time_ms, &judged, chart.play.dt[k])?; }
                     else { model.frame(frame.time_ms, &judged, chart.play.dt[k])?; }
                     if !judged.is_empty() { wake_until = k + 2; }
+                    let replay = model.score.score.replay.as_ref().unwrap();
+                    for item in &replay[registered..] {
+                        let crate::full::score::ReplayCommand::Factor(command) = item else { continue; };
+                        if command.note == 0 { continue; }
+                        let block = crate::full::core::frame(command.time);
+                        // Only calls after registration can replay this command.
+                        // A rank calculation rewinds each disjoint section once.
+                        let mut rewinds = 1;
+                        let latest = block.saturating_mul(40).saturating_add(chart.delivery_radius_ms);
+                        let mut previous = frame.time_ms;
+                        for next in &chart.play.frames[k+1..] {
+                            if previous > latest { break; }
+                            let judged = next.judged.iter().any(|n| crate::full::core::frame(n.time_ms) <= block);
+                            if judged { rewinds += 1; }
+                            let due = |t| t > previous && t <= next.time_ms && crate::full::core::frame(t) <= block;
+                            if crate::full::core::frame(next.time_ms) <= block || judged
+                                || chart.full.events.iter().any(|&(_, t)| due(t))
+                                || chart.setup.fevers.iter().any(|&(start, end)| due(start) || due(end))
+                            { rewinds += 1; }
+                            previous = next.time_ms;
+                        }
+                        if sparse && chart.setup.fevers.len() == 3 {
+                            if let Some(gk) = &model.gk {
+                                while range < 2 && gk.controller.states[range].state == crate::full::gekisou::FINISH
+                                    && chart.setup.fevers[range + 1].0 <= command.time { range += 1; }
+                            }
+                        }
+                        operations[range] += 1 + rewinds;
+                        differences[range] += rewinds;
+                        undo.push((block, range, rewinds));
+                    }
+                    registered = replay.len();
                 }
                 let mut commands = model.score.score.note_factor_commands();
                 #[cfg(debug_assertions)]
@@ -957,6 +1053,24 @@ impl Compiler {
                 let absolute = commands.iter().fold(0.0_f64, |sum, c| {
                     (sum + f(f(c.1 as f64) / 100000.0).abs()).next_up()
                 });
+                // A physical permutation can interleave owners, but cannot reorder
+                // commands from one owner with monotone activation times.
+                let mut peak = 0.0_f64;
+                let (mut lower, mut higher) = (0.0_f64, 0.0_f64);
+                let mut minimum = 0.0_f64;
+                let mut previous = i32::MIN;
+                for item in model.score.score.replay.take().unwrap_or_default() {
+                    if let crate::full::score::ReplayCommand::Factor(command) = item {
+                        if command.note == 0 { continue; }
+                        if command.time < previous { peak = absolute; break; }
+                        previous = command.time;
+                        let value = f(f(command.note as f64) / 100000.0);
+                        lower = (lower + value).next_down();
+                        higher = (higher + value).next_up();
+                        peak = peak.max(higher);
+                        minimum = minimum.min(lower);
+                    }
+                }
                 let (mut at, mut sum) = (0, 0.0_f64);
                 let values = chart
                     .times
@@ -970,11 +1084,17 @@ impl Compiler {
                     })
                     .collect();
                 let effect = Arc::new(Effect {
+                    peak: (peak - minimum).next_up(),
+                    operations,
+                    differences,
+                    sparse,
+                    undo,
                     values,
                     absolute,
                     commands: commands.len(),
                 });
-                self.bytes += effect.values.len() * 8 + 128;
+                self.bytes += effect.values.len() * 8
+                    + effect.undo.capacity() * std::mem::size_of::<(i32, usize, usize)>() + 160;
                 self.effects.insert(key, Arc::clone(&effect));
                 effect
             };
@@ -1049,14 +1169,57 @@ impl Compiler {
             basis
         };
         let mut base = 0.0_f64;
+        let mut position_base = 0.0_f64;
+        let mut ordinary_error = 0.0_f64;
+        let mut difference_weight = 0.0_f64;
+        let peak = effects.iter().fold(1.0_f64, |sum, effect| (sum + effect.peak).next_up());
+        // The simulator undoes a whole 40 ms score block in one subtraction.
+        // Its earliest possible rewind covers every later write to that block.
+        let mut undos = HashMap::<i32, (usize, usize, usize)>::default();
+        for &(block, range, rewinds) in effects.iter().flat_map(|effect| &effect.undo) {
+            let saved = undos.entry(block).or_insert((range, rewinds, 0));
+            saved.0 = saved.0.min(range);
+            saved.1 = saved.1.max(rewinds);
+            saved.2 += 1;
+        }
+        let mut count = 0;
+        let mut differences = 0;
+        let u = 2.0_f64.powi(-24);
+        let residual: [(f64, f64); 3] = std::array::from_fn(|range| {
+            count += effects.iter().map(|e| e.operations[range]).sum::<usize>();
+            differences += effects.iter().map(|e| e.differences[range]).sum::<usize>();
+            count += undos.values().filter_map(|&(at, amount, _)| (at == range).then_some(amount)).sum::<usize>();
+            // Bound the full error recurrence, including live-skill expiry writes.
+            ((count as f64 * u / 0.99).next_up(), (differences as f64 * u / 0.99).next_up())
+        });
+        // A live skill may expire in the previous score block. Charge a
+        // replay of the busiest block for each such expiry.
+        let late = undos.values().map(|&(_, _, writes)| 2 * writes + 1).max().unwrap_or(0);
+        let adjustment = (late as f64 * u / 0.99 * basis.weights.general[chart.notes.len()]).next_up();
+        if (count + differences + 32 * late) as f64 * u >= 0.009
+            || effects.iter().any(|effect| !effect.sparse) {
+            position_base = f64::INFINITY;
+        }
+        let mut at = 0;
         for (i, &beta) in basis.notes.iter().enumerate() {
             let sum = effects
                 .iter()
                 .fold(1.0_f64, |sum, effect| (sum + effect.values[i]).next_up());
             base += beta * (sum + error).next_up().max(0.0);
+            let time = chart.times[i].saturating_add(80).saturating_add(chart.delivery_radius_ms);
+            while at < 2 && ranges.get(at + 1).is_some_and(|&(start, _)| start <= time) { at += 1; }
+            let (allowance, difference) = if ranges.first().is_some_and(|&(start, _)| time < start) { (0.0, 0.0) } else { residual[at] };
+            position_base += beta * (sum + peak * allowance).next_up().max(0.0);
+            ordinary_error = (ordinary_error + (beta * allowance).next_up()).next_up();
+            difference_weight = (difference_weight + (beta * difference).next_up()).next_up();
         }
         self.bytes += 256 + 32 * (1 + weight_key.1.len());
         let upper = Arc::new(Upper {
+            position_base,
+            ordinary_error,
+            difference_weight,
+            adjustment,
+            peak,
             context: Arc::clone(converted),
             base,
             weights: Arc::clone(&basis.weights),

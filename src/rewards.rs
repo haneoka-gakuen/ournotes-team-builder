@@ -12441,7 +12441,7 @@ pub(crate) fn order_score_coefficients_with_base(
     slots: &[Arc<live::Slot>],
     base: f64,
 ) -> Option<Vec<f64>> {
-    let prepared = prepare_order_coefficients(master, chart, weights, slots, base)?;
+    let prepared = prepare_order_coefficients(master, chart, weights, slots, base, false)?;
     Some(live::orders().iter().map(|order| {
         let coefficient = order.iter().enumerate().fold(prepared.base, |sum, (event, &slot)| {
             add(sum, prepared.events[slot][event])
@@ -12456,8 +12456,14 @@ pub(crate) fn mean_score_coefficient(
     weights: &crate::gekiso_objective::Weights,
     slots: &[Arc<live::Slot>],
 ) -> Option<f64> {
-    let prepared = prepare_order_coefficients(master, chart, weights, slots, weights.base)?;
-    // Every slot occupies every event in one fifth of the 120 skill orders.
+    position_mean_coefficient(master, chart, weights, slots, weights.base, false)
+}
+
+pub(crate) fn position_mean_coefficient(
+    master: &Master, chart: &gekiso::Chart, weights: &crate::gekiso_objective::Weights,
+    slots: &[Arc<live::Slot>], base: f64, fixed_grades: bool,
+) -> Option<f64> {
+    let prepared = prepare_order_coefficients(master, chart, weights, slots, base, fixed_grades)?;
     let sum = prepared.events.into_iter().flatten().fold(prepared.base, |sum, value| {
         add(sum, up(value / 5.0))
     });
@@ -12477,6 +12483,7 @@ fn prepare_order_coefficients(
     weights: &crate::gekiso_objective::Weights,
     slots: &[Arc<live::Slot>],
     base: f64,
+    fixed_judgements: bool,
 ) -> Option<OrderCoefficients> {
     let mut events = [[0.0; 5]; 5];
     let (mut absolute, mut actions) = (0.0, 0usize);
@@ -12495,6 +12502,20 @@ fn prepare_order_coefficients(
             for (event, &(_, time)) in chart.full.events.iter().take(5).enumerate() {
                 let start = chart.times.partition_point(|&t| t < time);
                 let end = chart.times.partition_point(|&t| t < time + duration);
+                // Only use early release when the whole grade sequence is fixed.
+                // Ignore the triggering frame and allow for the delivery delay.
+                let end = if fixed_judgements && !effect.release_judgements.is_empty() {
+                    let frames = &chart.play.frames;
+                    let first = frames.partition_point(|frame| frame.time_ms <= time.saturating_add(40));
+                    frames[first..].iter()
+                        .take_while(|frame| frame.time_ms <= time.saturating_add(duration))
+                        .find(|frame| frame.judged.iter().any(|note|
+                            effect.release_judgements.contains(&(note.judgement as usize))))
+                        .map_or(end, |frame| {
+                            let until = frame.time_ms.saturating_add(chart.delivery_radius_ms).saturating_add(1);
+                            chart.times.partition_point(|&t| t <= until).clamp(start, end)
+                        })
+                } else { end };
                 let weight = if effect.kind == 2000 {
                     weights.general[end] - weights.general[start]
                 } else {

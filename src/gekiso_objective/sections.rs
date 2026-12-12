@@ -280,6 +280,9 @@ pub(super) fn tie(a: &Value, b: &Value) -> std::cmp::Ordering {
 struct JustCountCeiling {
     member_bonus: Vec<i32>,
     notes: Vec<[i32; 3]>,
+    raw: Vec<[i32; 3]>,
+    members_convert: Vec<bool>,
+    snaps_convert: Vec<bool>,
 }
 
 impl JustCountCeiling {
@@ -335,10 +338,14 @@ impl JustCountCeiling {
             _ => None,
         };
 
+        let converts = |row: &crate::master::SkillEffect| row.kind == 13005 || row.kind == 12006 && row.value == 6;
+        let mut members_convert = vec![false; env.members.len()];
+        let mut snaps_convert = vec![false; env.snaps.len()];
         let mut effects = Vec::with_capacity(env.members.len());
-        for member in env.members {
+        for (member, can_convert) in env.members.iter().zip(&mut members_convert) {
             if let Some(rows) = master.live_skills.get(&member.card.live_skill_id) {
                 for row in rows.iter().filter(|row| row.level == member.growth.live_skill_level) {
+                    *can_convert |= converts(row);
                     inspect(row, false)?;
                 }
             }
@@ -347,15 +354,17 @@ impl JustCountCeiling {
                 .filter(|skill| matches!(skill.mission_type, 3 | 4))
             {
                 for row in skill.effects.iter().filter(|row| row.level == member.growth.gekiso_skill_level) {
+                    *can_convert |= converts(row);
                     inspect(row, true)?;
                     if row.kind == 13000 { buffs.push(row); }
                 }
             }
             effects.push(buffs);
         }
-        for snap in env.snaps {
+        for (snap, can_convert) in env.snaps.iter().zip(&mut snaps_convert) {
             for (id, level) in snap.card.support_skills.into_iter().zip(snap.skill_levels) {
                 for row in master.support_skills.get(&id).into_iter().flatten().filter(|row| row.level == level) {
+                    *can_convert |= converts(row);
                     inspect(row, false)?;
                 }
             }
@@ -364,6 +373,7 @@ impl JustCountCeiling {
                     .filter(|skill| matches!(skill.mission_type, 3 | 4))
                 {
                     for row in skill.effects.iter().filter(|row| row.level == level) {
+                        *can_convert |= converts(row);
                         inspect(row, false)?;
                     }
                 }
@@ -371,8 +381,10 @@ impl JustCountCeiling {
         }
 
         let mut counts = Vec::with_capacity(charts.len());
+        let mut raw_counts = Vec::with_capacity(charts.len());
         for chart in charts {
             let mut counts_by_range = [0_i32; 3];
+            let mut raw = [0_i32; 3];
             for judged in chart.play.frames.iter().flat_map(|frame| &frame.judged) {
                 let note = chart.full.notes.get(usize::try_from(judged.note_id.checked_sub(1)?).ok()?)?;
                 if note.id != judged.note_id { return None; }
@@ -381,14 +393,16 @@ impl JustCountCeiling {
                     && (!master.live.timing_types.contains(&note.judgement_type)
                         || master.live.just_types.contains(&note.judgement_type));
                 if judged.judgement == 6 || can_convert {
-                    for (&(start, end), count) in chart.setup.fevers.iter().zip(&mut counts_by_range) {
+                    for ((&(start, end), count), plain) in chart.setup.fevers.iter().zip(&mut counts_by_range).zip(&mut raw) {
                         if start <= note.time_ms && note.time_ms <= end {
                             *count = count.checked_add(1)?;
+                            if judged.judgement == 6 { *plain += 1; }
                         }
                     }
                 }
             }
             counts.push(counts_by_range);
+            raw_counts.push(raw);
         }
 
         let condition_at = |id: &i32, life| {
@@ -421,20 +435,41 @@ impl JustCountCeiling {
             }
             if unknown { None } else { Some(false) }
         };
+        let life_gate = |row: &crate::master::SkillEffect| {
+            if row.trigger_type != 1 || !one(row.trigger_group, 7010) { return None; }
+            let [set] = master.condition_sets.get(&row.condition_group)?.as_slice() else { return None; };
+            let [id] = set.as_slice() else { return None; };
+            let condition = master.conditions.get(id)?;
+            if !(2000..=2003).contains(&condition.kind) { return None; }
+            Some((condition.kind, condition.values.first()?.to_bits(), condition.positive))
+        };
         let member_bonus = effects.into_iter().map(|rows| {
+            // Both branches sample LIFE at the same range opening. At most
+            // one can activate, including on charts where a MISS costs LIFE.
+            if let [first, second] = rows.as_slice() {
+                if let Some((kind, value, positive)) = life_gate(first) {
+                    if first.trigger_group == second.trigger_group && life_gate(second) == Some((kind, value, !positive)) {
+                        return Some(rows.iter().filter(|row| active(row.condition_group) != Some(false))
+                            .map(|row| row.value).max().unwrap_or(0));
+                    }
+                }
+            }
             rows.into_iter().filter(|row| active(row.condition_group) != Some(false))
                 .try_fold(0_i32, |sum, row| sum.checked_add(row.value))
         }).collect::<Option<_>>()?;
-        Some(Self { member_bonus, notes: counts })
+        Some(Self { member_bonus, notes: counts, raw: raw_counts, members_convert, snaps_convert })
     }
 
-    fn rank_upper(&self, members: &[usize], references: &[Summary]) -> Option<[f64; 2]> {
+    fn rank_upper(&self, members: &[usize], references: &[Summary], convertible: bool) -> Option<[f64; 2]> {
+        self.count_upper(members, references, if convertible { &self.notes } else { &self.raw })
+    }
+    fn count_upper(&self, members: &[usize], references: &[Summary], counts: &[[i32;3]]) -> Option<[f64; 2]> {
         let multiplier = members.iter().try_fold(1_i32, |sum, &member| sum.checked_add(self.member_bonus[member]))?;
         // The simulator's float32 factor additions and integer counts are
         // exact in this domain.
         if multiplier > 1 << 24 { return None; }
         let mut ranges = [0.0; 3];
-        for (notes, reference) in self.notes.iter().zip(references) {
+        for (notes, reference) in counts.iter().zip(references) {
             for range in 0..3 {
                 let count = notes[range].checked_mul(multiplier)?;
                 let reference = reference.metrics[range];
@@ -470,6 +505,8 @@ pub(super) struct Wrapper<'a, 'b> {
     floor_rank: Option<[f64; 3]>,
     inert_snapshots: bool,
     just_count_ceiling: Option<JustCountCeiling>,
+    require_converter: bool,
+    position_rank: Option<[f64; 3]>,
     domain_team: Option<Team>,
     just_ceiling: Option<Vec<Chart>>,
     just_ceil_cache: HashMap<Vec<usize>, [f64; 2]>,
@@ -616,7 +653,7 @@ impl<'a, 'b> Wrapper<'a, 'b> {
         let metric_bounds = fields.owner_local() && plan.opponents.iter().all(Option::is_none)
             && charts.iter().all(|chart| !gekiso::uses_full_replay(env.master, chart, &plan.seeds));
         let perfect_judgements = charts.iter().all(|chart| chart.judgements.iter().all(|&grade| grade >= 5));
-        let just_count_ceiling = (charts.len() >= 16 && plan.opponents.iter().all(Option::is_none))
+        let just_count_ceiling = ((charts.len() >= 16 || base.defer_positions()) && plan.opponents.iter().all(Option::is_none))
             .then(|| JustCountCeiling::new(env, charts)).flatten();
         Self {
             base,
@@ -633,6 +670,8 @@ impl<'a, 'b> Wrapper<'a, 'b> {
             metric_master,
             inert_snapshots,
             just_count_ceiling,
+            require_converter: false,
+            position_rank: None,
             domain_team: None,
             just_ceiling,
             just_ceil_cache: reused.ceilings,
@@ -965,6 +1004,32 @@ impl<'a, 'b> Wrapper<'a, 'b> {
 }
 impl Objective for Wrapper<'_, '_> {
     fn physical_positions(&self) -> bool { true }
+    fn defer_positions(&self) -> bool {
+        self.just_count_ceiling.is_some() && self.base.defer_positions()
+    }
+    fn position_bound(&mut self, members: &[usize], snaps: &[i32], totals: Totals) -> f64 {
+        self.position_rank = None;
+        if self.require_converter && self.just_count_ceiling.as_ref().is_some_and(|ceiling| {
+            !snaps.iter().any(|&snap| snap >= 0 && ceiling.snaps_convert[snap as usize])
+        }) {
+            return f64::NEG_INFINITY;
+        }
+        let upper = self.base.position_bound(members, snaps, totals);
+        if upper >= self.plan.pruning_floor() && !self.perfect_judgements {
+            if let (Some(ceiling), Some(floor)) = (&self.just_count_ceiling, self.floor_rank) {
+                if let Some(counts) = self.base.position_just_counts(members, snaps) {
+                    if let Some([weakest,sum]) = ceiling.count_upper(members, &self.plan.references, &counts) {
+                        let rank = [weakest, sum, self.plan.score_ceiling.unwrap_or(f64::INFINITY)];
+                        self.position_rank = Some(rank);
+                        if rank <= floor {
+                            return f64::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+        self.bound_key(upper)
+    }
     fn has_team_filter(&self) -> bool {
         true
     }
@@ -1088,16 +1153,32 @@ impl Objective for Wrapper<'_, '_> {
     }
     fn prepare_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
         self.domain_team = None;
+        // Without a converter, every physical layout is bounded by the
+        // chart's original JUST count. Only a converter can break that tie.
+        self.require_converter = self.defer_positions() && self.just_count_ceiling.as_ref().is_some_and(|ceiling| {
+            if members.iter().any(|&m| ceiling.members_convert[m]) { return false; }
+            let Some([primary, secondary]) = ceiling.rank_upper(members, &self.plan.references, false) else { return false; };
+            let score = self.plan.score_ceiling.unwrap_or(f64::INFINITY);
+            self.floor_rank.is_some_and(|floor| [primary, secondary, score] <= floor)
+        });
         self.base.prepare_assignment(members, options);
     }
     fn partial_assignment_domains(&self) -> bool {
         false
+    }
+    fn refine_assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        if !self.metric_bounds && self.defer_positions() {
+            self.base.refine_assignment_domains(members, options)
+        } else { None }
     }
     fn assignment_domains(
         &mut self,
         members: &[usize],
         options: &[Vec<i32>],
     ) -> Option<Vec<Vec<Vec<i32>>>> {
+        if !self.metric_bounds && self.defer_positions() {
+            return self.base.assignment_domains(members, options);
+        }
         if !self.metric_bounds || self.inert_snapshots || self.just_count_ceiling.is_some()
         {
             // The roster count ceiling already rejects the low-count side.
@@ -1128,6 +1209,11 @@ impl Objective for Wrapper<'_, '_> {
         options: &[Vec<i32>],
         complete: bool,
     ) {
+        if !self.metric_bounds && self.defer_positions() {
+            self.domain_team = None;
+            self.base.prepare_assignment_domain(members, options, complete);
+            return;
+        }
         self.domain_team = complete.then(|| Team {
             members: members.to_vec(),
             snaps: options.iter().map(|row| row[0]).collect(),
@@ -1135,6 +1221,14 @@ impl Objective for Wrapper<'_, '_> {
         self.base.prepare_assignment(members, options);
     }
     fn cached_domain_rank_upper(&self, members: &[usize], options: &[Vec<i32>]) -> Option<[f64; 3]> {
+        if !self.metric_bounds && self.defer_positions() {
+            if self.require_converter && self.just_count_ceiling.as_ref().is_some_and(|ceiling|
+                options.iter().flatten().all(|&snap| snap < 0 || !ceiling.snaps_convert[snap as usize]))
+            {
+                return Some([f64::NEG_INFINITY; 3]);
+            }
+            return None;
+        }
         let mut key = [0; 5];
         for (slot, (&member, row)) in members.iter().zip(options).enumerate() {
             key[slot] = self.actors.get(&(member, row[0])).copied().flatten()?;
@@ -1188,8 +1282,12 @@ impl Objective for Wrapper<'_, '_> {
         (f64::NEG_INFINITY, self.bound_key(upper))
     }
     fn leaf_rank_upper(&mut self, team: &Team, t: Totals) -> Option<[f64; 3]> {
-        let base_upper = self.base.cheap_assignment_bound(&team.members, t, &team.snaps, 5);
-        if base_upper < self.plan.pruning_floor() {
+        if self.defer_positions() && self.position_rank.is_some() {
+            return self.position_rank;
+        }
+        if !self.defer_positions()
+            && self.base.cheap_assignment_bound(&team.members, t, &team.snaps, 5) < self.plan.pruning_floor()
+        {
             return Some([f64::NEG_INFINITY; 3]);
         }
         let metric = self.metric_rank(team)?;
@@ -1198,7 +1296,7 @@ impl Objective for Wrapper<'_, '_> {
     }
     fn roster_rank_upper(&mut self, members: &[usize]) -> Option<[f64; 3]> {
         let coarse = self.just_count_ceiling.as_ref()
-            .and_then(|ceiling| ceiling.rank_upper(members, &self.plan.references));
+            .and_then(|ceiling| ceiling.rank_upper(members, &self.plan.references, true));
         let score = self.plan.score_ceiling.unwrap_or(f64::INFINITY);
         if let Some([weakest, sum]) = coarse {
             if self.floor_rank.is_some_and(|floor| {
@@ -1207,6 +1305,9 @@ impl Objective for Wrapper<'_, '_> {
             }) {
                 return Some([weakest, sum, score]);
             }
+        }
+        if self.defer_positions() {
+            return coarse.map(|[primary, secondary]| [primary, secondary, score]);
         }
         let metric = if self.inert_snapshots {
             self.metric_rank(&Team {
@@ -1289,6 +1390,30 @@ impl Wrapper<'_, '_> {
                 Some(music),
                 &[],
             )?;
+            // The deterministic replay evaluates the complete layout in
+            // shared score segments. A separate metric-only pass preserves
+            // per-order JUST counts and never reconstructs integer awards
+            // from a rounded average.
+            if self.plan.opponents[index].is_none() && self.plan.window_traces[index].is_none()
+                && replay.samples.is_empty() && chart.setup.missions.as_slice() == [3,3,3]
+                && !gekiso::replay_random(&self.plan.full_master, chart, &deck)
+            {
+                let master = &self.plan.full_master;
+                let scores = gekiso::replay_orders(master, chart, &deck, &[], power.total as i32)?;
+                if let Some([base_mean, bonus_mean]) = scores.base_and_bonus {
+                    let metrics = gekiso::sections::metric_samples(master, chart, &deck, &[0])?;
+                    let mut summary = Summary {
+                        base_mean, bonus_mean, range_scores: scores.range_scores,
+                        total_mean: scores.scores.mean, samples: metrics.len(), ..Summary::default()
+                    };
+                    for range in 0..3 {
+                        summary.record_metrics(range, metrics.iter().map(|row| f64::from(row[range])).collect());
+                    }
+                    replay.details.push(json!({"power":power.total,"slotPowers":power.slots,"detail":{"scores":scores.scores,"sectionPerformance":summary,"justWindow":summary.window}}));
+                    replay.summaries.push(summary);
+                    continue;
+                }
+            }
             let Some(rows) = crate::gekiso::sections::replay_until(
                 &self.plan.full_master,
                 chart,

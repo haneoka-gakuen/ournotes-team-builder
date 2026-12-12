@@ -12252,7 +12252,10 @@ fn replay_support_key(master: &Master, actor: &Performer, global_converters: &Ha
                 row.execute_limit as u64,
                 row.limit_count as u64,
                 row.max_value as u64,
-                if protected.contains(&row.id) || global_converters.contains(&row.id) {
+                // A duration extension only updates this member's timer.
+                // It has no entry in the applier or conversion maps, even
+                // when its raw ID also occurs in another skill table.
+                if row.kind != 15000 && (protected.contains(&row.id) || global_converters.contains(&row.id)) {
                     row.id as u64
                 } else {
                     u64::MAX
@@ -12263,6 +12266,15 @@ fn replay_support_key(master: &Master, actor: &Performer, global_converters: &Ha
         }
     }
     Some(key)
+}
+
+fn replay_program(master: &Master, mut actor: Performer, conversions: &HashSet<i32>,
+    dead_before_recovery: bool, combo_upper: Option<f64>) -> ReplayShape {
+    let support = replay_support_key(master, &actor, conversions, dead_before_recovery);
+    let gekiso = gekiso_support_program(master, &actor, combo_upper);
+    if support.is_some() { actor.support_skills.clear(); }
+    if gekiso.is_some() { actor.gekisou_support_skills.clear(); }
+    ReplayShape { actor, support: support.unwrap_or_default(), gekiso_support: gekiso.unwrap_or_default() }
 }
 
 pub(crate) fn replay_gekiso_support_key(master: &Master, actor: &Performer) -> Option<Vec<u64>> {
@@ -12315,7 +12327,7 @@ fn gekiso_support_program(master: &Master, actor: &Performer, combo_upper: Optio
     Some(key)
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct ReplayShape {
     actor: Performer,
     support: Vec<u64>,
@@ -12378,7 +12390,19 @@ impl ProjectionCeiling {
     }
 }
 
+pub(crate) fn physical_just(chart: &Chart, criterion: Criterion, seeds: &[i32]) -> bool {
+    chart.setup.missions.as_slice() == [3, 3, 3] && chart.accuracy.miss_every == 0
+        && chart.accuracy.great == 0.0
+        && criterion == Criterion::Mean && seeds.is_empty() && !chart.luck
+}
+
+pub(crate) fn physical_replay(chart: &Chart, criterion: Criterion, seeds: &[i32]) -> bool {
+    chart.setup.missions.as_slice() == [3, 3, 3] && (chart.accuracy.miss_every != 0 || chart.accuracy.great > 0.0)
+        && criterion == Criterion::Mean && seeds.is_empty() && !chart.luck
+}
+
 struct ReplayObjective<'a> {
+    verify_positions: bool,
     master: &'a Master,
     members: &'a [Member],
     snaps: &'a [Snap],
@@ -12833,14 +12857,12 @@ impl ReplayObjective<'_> {
         actor
     }
 
-    fn normalized_shape(&self, mut actor: Performer, dead_before_recovery: bool, combo_upper: Option<f64>) -> ReplayShape {
-        let support = self.alias_allowed.then(|| {
-            replay_support_key(self.master, &actor, &self.conversion_rows, dead_before_recovery)
-        }).flatten();
-        let gekiso = self.alias_allowed.then(|| gekiso_support_program(self.master, &actor, combo_upper)).flatten();
-        if support.is_some() { actor.support_skills.clear(); }
-        if gekiso.is_some() { actor.gekisou_support_skills.clear(); }
-        ReplayShape { actor, support: support.unwrap_or_default(), gekiso_support: gekiso.unwrap_or_default() }
+    fn normalized_shape(&self, actor: Performer, dead_before_recovery: bool, combo_upper: Option<f64>) -> ReplayShape {
+        if self.alias_allowed {
+            replay_program(self.master, actor, &self.conversion_rows, dead_before_recovery, combo_upper)
+        } else {
+            ReplayShape { actor, support: Vec::new(), gekiso_support: Vec::new() }
+        }
     }
 
     fn shape_id(&mut self, member: usize, snap: i32) -> u32 {
@@ -12976,7 +12998,14 @@ impl ReplayObjective<'_> {
 
 }
 impl Objective for ReplayObjective<'_> {
-    fn physical_positions(&self) -> bool { self.locked_layouts }
+    fn physical_positions(&self) -> bool { self.locked_layouts || self.defer_positions() }
+    fn defer_positions(&self) -> bool {
+        self.verify_positions && !self.locked_layouts && self.just_window.is_none()
+            && physical_replay(self.chart, self.criterion, self.seeds)
+    }
+    fn position_bound(&mut self, members: &[usize], snaps: &[i32], t: Totals) -> f64 {
+        self.interval(&Team { members: members.to_vec(), snaps: snaps.to_vec() }, t).1
+    }
     fn live_floor(&self) -> bool { self.cooperative_floor }
     fn live_floor_exclusive(&self) -> bool { false }
     fn needs_power_cap(&self)->bool { true }
@@ -13667,6 +13696,7 @@ fn native_levels(
                                 }),
                                 &seed.hits,
                                 Some(&seed.bounds),
+                                true,
                             )
                         })
                     };
@@ -13783,7 +13813,7 @@ fn level_order(env: &Environment<'_>, bonuses: &[i32], levels: &[i32]) -> Vec<i3
 }
 
 pub fn search(input: Input<'_>) -> Result<search::Output, String> {
-    search_levels(input, None, &[], None)
+    search_levels(input, None, &[], None, true)
 }
 struct ReplayCeilingInputs {
     combo_budget: usize,
@@ -13818,7 +13848,13 @@ fn replay_ceiling_inputs(master: &Master, chart: &Chart, members: &[Member], sna
 }
 
 pub(crate) fn search_scored(input: Input<'_>, scores: &[Hit]) -> Result<search::Output, String> {
-    search_levels(input, None, scores, None)
+    if !input.seed_only && input.env.music.is_some()
+        && !gekiso::uses_full_replay(input.env.master, input.chart, &input.seeds)
+        && physical_just(input.chart, input.criterion, &input.seeds)
+    {
+        return shared::single_just(input);
+    }
+    search_levels(input, None, scores, None, true)
 }
 
 fn search_levels(
@@ -13826,6 +13862,7 @@ fn search_levels(
     selected_levels: Option<LevelSchedule>,
     initial_scores: &[Hit],
     shared_bounds: Option<&SharedLevelBounds>,
+    verify_positions: bool,
 ) -> Result<search::Output, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let whole = selected_levels.is_none();
@@ -13853,7 +13890,9 @@ fn search_levels(
         return Ok(search::Output { hits: Vec::new(), proven: true, bound: None, stats: search::Stats::default() });
     }
     let locked_layouts = locked_layout_search(&env, chart);
-    if !seed_only && gekiso::uses_full_replay(env.master, chart, &seeds) {
+    if !seed_only && (gekiso::uses_full_replay(env.master, chart, &seeds)
+        || physical_replay(chart, criterion, &seeds) && just_window.is_none())
+    {
         let bonuses = opening_combo_bonuses(env.master, env.members, &chart.setup.missions);
         let mut constraints = env.constraints.clone();
         if chart.setup.missions.iter().any(|m| *m == 1 || *m == 4) && min_combo_bonus > 1 {
@@ -13926,6 +13965,7 @@ fn search_levels(
                 member_combo, streaks, available_guards: [0; 5],
                 roster: [usize::MAX; 5], options: Vec::new(), domain: 0 });
         let mut objective = ReplayObjective {
+            verify_positions,
             locked_layouts,
             master: env.master,
             members: env.members,

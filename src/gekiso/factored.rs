@@ -5,6 +5,7 @@
 use super::*;
 use crate::master::SkillEffect;
 pub(super) mod upper;
+mod segments;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
@@ -548,6 +549,7 @@ pub(super) struct Cache {
     sampled_inputs: SharedSamples,
     measured_ordinary: Option<MeasuredOrdinary>,
     independent_ordinary: IndependentOrdinaryCache,
+    segments: Option<segments::Replays>,
     pub(super) converter_frames: Option<((i32, bool), Arc<[crate::full::model::ConverterFrame]>)>,
 }
 pub(super) fn just_context(master: &Master, chart: &Chart, deck: &[Performer]) -> Option<Context> {
@@ -2654,7 +2656,7 @@ fn score_orders<'a, const SETTLE: bool>(
     };
     let from = if reuse_ordinary || !chart.luck { prefix_end } else { 0 };
     let share_notes = SETTLE && !draw.notes.is_empty();
-    let state = if let Some(prior) = prefix.as_ref().filter(|_| from > 0) {
+    let mut state = if let Some(prior) = prefix.as_ref().filter(|_| from > 0) {
         let mut state = prior.clone();
         if share_notes {
             let notes = crate::full::score::SharedScoreNotes::new(&draw.notes, &state.score.calculator, state.score.max_frame);
@@ -2733,6 +2735,11 @@ fn score_orders<'a, const SETTLE: bool>(
         initial
     };
     let mut values = vec![(0.0, [0.0; 3]); 120];
+    if SETTLE && from == 0 {
+        if let Some(complete) = tree.segmented(master, &mut state, orders, &mut values)? {
+            return Ok(complete.then_some(values));
+        }
+    }
     Ok(tree.visit(state, branch, from, &mut values)?.then_some(values))
 }
 pub(super) fn scores(
@@ -2954,7 +2961,7 @@ fn settle_profiles(
             std::array::from_fn(|_| None)
         });
         let mut sample_prefix = None;
-        let prefix_end = if share_group_score && draws[0].ordinary_start() >= 256 {
+        let prefix_end = if independent_replay { 0 } else if share_group_score && draws[0].ordinary_start() >= 256 {
             let draw = &draws[0];
             let end = draw.ordinary_start();
             if group_score_tape.as_ref().is_none_or(|previous| {

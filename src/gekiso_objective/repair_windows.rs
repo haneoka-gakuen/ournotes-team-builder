@@ -1,4 +1,5 @@
 //! Grade and combo ceilings for teams with limited MISS/BAD conversion.
+mod paths;
 use std::sync::Arc;
 
 use super::{
@@ -16,6 +17,7 @@ impl RepairGrades {
 
 /// Bounds and assignment domains for one chart and one physical card pool.
 pub(super) struct Prepared<'a> {
+    paths: Option<paths::Paths<'a>>,
     master: &'a Master,
     members: &'a [Member],
     snapshots: &'a [Snap],
@@ -49,7 +51,7 @@ impl<'a> Prepared<'a> {
         snapshots: &'a [Snap],
         cache_limit: usize,
     ) -> Option<Self> {
-        if chart.accuracy.miss_every == 0
+        if chart.accuracy.miss_every == 0 && chart.accuracy.great == 0.0
             || chart.setup.missions.iter().any(|&mission| mission != 3)
             || chart
                 .judge_frac
@@ -106,7 +108,7 @@ impl<'a> Prepared<'a> {
                 active = false;
             }
         }
-        if notes.is_empty() {
+        if notes.is_empty() && chart.accuracy.great == 0.0 {
             return None;
         }
         // The active-range checker must see every END even when no judgement
@@ -227,6 +229,7 @@ impl<'a> Prepared<'a> {
         }
         Some(Self {
             master,
+            paths: paths::Paths::new(master, relaxed, chart, members, snapshots),
             relaxed: relaxed.clone(),
             power: None,
             members,
@@ -344,6 +347,9 @@ impl<'a> Prepared<'a> {
                 .fold(self.suffix[slot + 1], RepairGrades::join);
         }
     }
+    pub(super) fn just_counts(&self, members: &[usize], assigned: &[i32]) -> Option<[i32; 3]> {
+        self.paths.as_ref()?.counts(members, assigned)
+    }
     pub(super) fn order_ceilings(
         &mut self,
         chart: &Chart,
@@ -381,6 +387,10 @@ impl<'a> Prepared<'a> {
                 .any(|(slot, &snap)| !self.allowed[(snap + 1) as usize][slot])
         {
             return None;
+        }
+        if self.notes.is_empty() {
+            if fixed != 5 { return None; }
+            return self.paths.as_mut()?.cap(chart, team, assigned, power, criterion);
         }
         let grade = (0..fixed)
             .map(|slot| self.rows[team[slot] * self.width + (assigned[slot] + 1) as usize])
@@ -446,6 +456,13 @@ impl<'a> Prepared<'a> {
             *last = self.domain;
         }
         let mut upper = bound.score_ceiling(team, assigned, fixed, power, criterion);
+        if fixed == 5 {
+            if let Some(precise) = self.paths.as_mut().and_then(|paths|
+                paths.cap(chart, team, assigned, power, criterion))
+            {
+                upper = upper.min(precise);
+            }
+        }
         if let Some((base, totals, limit)) =
             pricing.filter(|&(_, _, limit)| fixed < 5 && upper >= limit && self.power.is_some())
         {

@@ -655,8 +655,10 @@ impl Engine {
                     .map(|(m, s)| Performer::from_member(&scoped.master, m, s.as_ref()))
                     .collect();
                 let power = resolved.power.total as i32;
-                let sampled = if shared && deadline.is_infinite() && replay_deadline.is_infinite()
-                    && !versus && trace.is_none() && cache.reference_samples.is_empty()
+                // Completed deterministic charts already contain all 120 scores.
+                // Keep the chart-level deadline check when resuming this phase.
+                let sampled = if shared && !versus && trace.is_none() && cache.reference_samples.is_empty()
+                    && (!random || deadline.is_infinite() && replay_deadline.is_infinite())
                 {
                     let reused = if !random {
                         cache.reference_scores.get(index).map_or(Ok(None), |known| {

@@ -372,6 +372,9 @@ struct Combined<'k, 'a> {
     last_prefix: Option<(usize, [i32; 5])>,
     prefix_ceilings: [PrefixCeilings; 5],
     formation_bounds: Option<FormationBounds>,
+    position_bounds: Option<(f64, FormationBounds)>,
+    seen_position_scores: Option<HashMap<[Vec<u32>; 5], f64>>,
+    replay_programs: Option<(HashSet<i32>, HashMap<ReplayShape, u32>)>,
     settlement_gaps: Vec<Option<f64>>,
     refinement_order: Vec<usize>,
     joint: Option<Vec<SharedPowerBound>>,
@@ -754,6 +757,9 @@ impl<'k, 'a> Combined<'k, 'a> {
             prefix_ceilings: std::array::from_fn(|_| PrefixCeilings::default()),
             replay: None,
             formation_bounds: None,
+            position_bounds: None,
+            seen_position_scores: None,
+            replay_programs: None,
             settlement_gaps,
             refinement_order,
             joint: None,
@@ -1108,6 +1114,25 @@ impl<'k, 'a> Combined<'k, 'a> {
         self.min_combo <= 1 || self.songs
             .iter()
             .all(|song| song.adapter.kernel.meets_combo(members, self.min_combo))
+    }
+
+    fn replay_positions(&self) -> bool {
+        !self.fixed_pairs && self.songs.iter().all(|song| {
+            let k = &song.adapter.kernel;
+            k.just_window.is_none() && physical_replay(k.chart, k.criterion, &k.seeds)
+        })
+    }
+
+    fn deferred_just_positions(&self) -> bool {
+        self.ordered_snapshot_programs
+            && self.songs.iter().all(|song| {
+                let k = &song.adapter.kernel;
+                k.owner_local && k.healthy && k.steady_life && k.seeds.is_empty()
+                    && k.just_context.is_some() && !k.chart.luck
+                    && k.chart.setup.missions.as_slice() == [3, 3, 3]
+                    && k.chart.accuracy.great == 0.0
+                    && k.chart.accuracy.miss_every == 0
+            })
     }
 
     fn grouped_leaf_upper(&self, team: &Team) -> Option<f64> {
@@ -1711,6 +1736,40 @@ impl<'k, 'a> Combined<'k, 'a> {
     }
 }
 
+fn replay_slot(kernel: &Kernel<'_>, member: usize, snap: i32, conversions: &HashSet<i32>) -> ReplayShape {
+    let mut actor = Performer::from_member(kernel.master, &kernel.members[member],
+        (snap >= 0).then(|| &kernel.snaps[snap as usize]));
+    actor.gekisou_support_skills.retain(|&(id, _)| kernel.master.gekiso_support_skills
+        .get(&id).is_some_and(|skill| matches!(skill.mission_type, 3 | 4)));
+    let duration_only = actor.support_skills.iter().all(|&(id, level)| {
+        kernel.master.support_skills.get(&id).is_some_and(|rows| {
+            rows.iter().filter(|r| r.level == level).all(|r| {
+                r.kind == 15000 && r.release_group == 0 && r.reset_group == 0
+                    && kernel.master.condition_sets.get(&r.trigger_group).is_some_and(|sets| {
+                        sets.iter().flatten().all(|id| matches!(kernel.master.conditions[id].kind, 4010 | 5020))
+                    })
+            })
+        })
+    });
+    let mut shape = replay_program(kernel.master, actor, conversions, false, None);
+    // Only compare actors inside the very same roster. Once both support
+    // programs have resolved all static predicates, an unconditional live
+    // score and an inactive mission cannot inspect character identity.
+    if duration_only && shape.actor.support_skills.is_empty() && shape.actor.gekisou_support_skills.is_empty()
+        && shape.actor.gekisou_skill.is_some_and(|(id, _)|
+            kernel.master.gekiso_skills.get(&id).is_some_and(|s| !matches!(s.mission_type, 3 | 4)))
+        && shape.actor.live_skill.is_some_and(|(id, level)|
+            kernel.master.live_skills.get(&id).is_some_and(|rows| rows.iter().filter(|r| r.level == level)
+                .all(|r| r.kind == 2000 && r.trigger_group == 0 && r.condition_group == 0
+                    && r.release_group == 0 && r.reset_group == 0 && r.cumulative_id == 0)))
+    {
+        shape.actor.character_id = 0;
+        shape.actor.tag_ids.clear();
+        shape.actor.card_type = 0;
+    }
+    shape
+}
+
 impl Objective for Combined<'_, '_> {
     fn retain_budget_bound(&self) -> bool { false }
 
@@ -1762,7 +1821,7 @@ impl Objective for Combined<'_, '_> {
         }
     }
     fn assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
-        if !self.section_reference {
+        if !self.section_reference || self.replay_positions() {
             if let Some(groups) = self.songs.iter().find_map(|song| song.repair_windows.as_ref()).and_then(|windows| windows.groups(members, options, false)) {
                 return Some(groups);
             }
@@ -1796,7 +1855,7 @@ impl Objective for Combined<'_, '_> {
     }
     fn partial_assignment_domains(&self) -> bool { false }
     fn refine_assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
-        if !self.section_reference {
+        if !self.section_reference || self.replay_positions() {
             if let Some(groups) = self.songs.iter().find_map(|song| song.repair_windows.as_ref()).and_then(|windows| windows.groups(members, options, true)) {
                 return Some(groups);
             }
@@ -1848,7 +1907,14 @@ impl Objective for Combined<'_, '_> {
         // A score from another shard cannot decide the identity of a tied result.
         !self.has_team_filter()
     }
-    fn physical_positions(&self) -> bool { self.section_reference || self.fixed_pairs }
+    fn physical_positions(&self) -> bool {
+        self.section_reference || self.fixed_pairs || self.replay_positions()
+            || self.songs.iter().all(|song| {
+                let k = &song.adapter.kernel;
+                physical_just(k.chart, k.criterion, &k.seeds)
+            })
+    }
+    fn defer_positions(&self) -> bool { self.deferred_just_positions() || self.replay_positions() }
     fn canonical_leader(&self) -> bool {
         !self.physical_positions() && self.songs
             .iter()
@@ -2105,6 +2171,7 @@ impl Objective for Combined<'_, '_> {
         Some((upper / count).next_up())
     }
     fn prepare_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
+        self.position_bounds = None;
         self.final_snapshot_upper = None;
         if let Some(mask) = &self.conversion_mask {
             let width = self.songs[0].adapter.kernel.snaps.len() + 1;
@@ -2169,6 +2236,7 @@ impl Objective for Combined<'_, '_> {
         }
         let roster_changed = self.roster != members;
         if roster_changed {
+            if let Some(seen) = &mut self.seen_position_scores { seen.clear(); }
             self.roster_programs.clear();
             self.roster_program_ids.clear();
             self.roster = members.to_vec();
@@ -2391,6 +2459,89 @@ impl Objective for Combined<'_, '_> {
             self.joint_bound(assigned, from, t, limit, upper).map_or(upper, |joint| upper.min(joint))
         })
     }
+    fn same_position_program(&self, a: &Team, b: &Team) -> bool {
+        let Some((conversions, _)) = &self.replay_programs else { return false; };
+        let kernel = &self.songs[0].adapter.kernel;
+        let signature = |team: &Team| {
+            let mut profiles = std::array::from_fn::<_, 5, _>(|i|
+                replay_slot(kernel, team.members[i], team.snaps[i], conversions));
+            profiles[1..].sort_unstable();
+            profiles
+        };
+        signature(a) == signature(b)
+    }
+    fn position_just_counts(&self, members: &[usize], snaps: &[i32]) -> Option<Vec<[i32; 3]>> {
+        self.songs.iter().map(|song|song.repair_windows.as_ref()?.just_counts(members,snaps)).collect()
+    }
+    fn position_ceilings(&self) -> Vec<f64> {
+        self.position_bounds.as_ref().map_or_else(Vec::new, |(_, bounds)| bounds.scores.clone())
+    }
+    fn use_position_ceilings(&mut self, team: &Team, ceilings: &[f64]) {
+        self.formation_bounds = (ceilings.len() == self.songs.len()).then(|| FormationBounds {
+            members: team.members.as_slice().try_into().unwrap(),
+            snapshots: team.snaps.as_slice().try_into().unwrap(),
+            scores: ceilings.to_vec(),
+            refined: true,
+        });
+    }
+    fn position_bound(&mut self, members: &[usize], snaps: &[i32], t: Totals) -> f64 {
+        self.position_bounds = None;
+        let replay = self.replay_positions();
+        if (!replay && !self.deferred_just_positions()) || self.roster != members { return f64::INFINITY; }
+        let initial = self.cheap_assignment_bound(members, t, snaps, 5);
+        if initial < self.floor { return initial; }
+        let mut upper = self.upper(members, snaps, 5, false, self.floor, t.power).min(initial);
+        if upper < self.floor { return upper; }
+        let team = Team { members: members.to_vec(), snaps: snaps.to_vec() };
+        let mut complete = true;
+        let mut scores = std::mem::take(&mut self.last_bounds);
+        self.last_prefix = None;
+        for (index, song) in self.songs.iter_mut().enumerate() {
+            if replay { break; }
+            let kernel = &mut song.adapter.kernel;
+            let width = kernel.snaps.len();
+            let power = snaps.iter().enumerate().map(|(index, &snap)| {
+                song.slots[index][if snap < 0 { width } else { snap as usize }]
+            }).sum::<f64>();
+            let Some(bound) = kernel.position_mean_upper(&team, power) else { complete = false; continue; };
+            scores[index] = scores[index].min(bound);
+            upper = upper.min((scores.iter().fold(0.0_f64, |sum, value| (sum + value).next_up())
+                / scores.len() as f64).next_up());
+            if upper < self.floor { return upper; }
+        }
+        if self.seen_position_scores.is_some() && complete {
+            // Same leader, same members and the same physical programs up to
+            // a permutation. Every layout at a lower power is covered by a
+            // previously settled layout with exactly the same binary32 stream.
+            let mut key: [Vec<u32>; 5] = std::array::from_fn(|slot| {
+                let kernel = &self.songs[0].adapter.kernel;
+                if let Some((conversions, programs)) = &mut self.replay_programs {
+                    let shape = replay_slot(kernel, members[slot], snaps[slot], conversions);
+                    let id = programs.len() as u32;
+                    return vec![*programs.entry(shape).or_insert(id)];
+                }
+                let card = &kernel.members[members[slot]];
+                let mut row = vec![card.card.live_skill_id as u32, card.growth.live_skill_level as u32,
+                    card.card.gekiso_skill_id as u32, card.growth.gekiso_skill_level as u32];
+                row.extend(self.shape_charts.iter().map(|&index| {
+                    self.songs[index].adapter.kernel.bound_shape_id(members[slot], snaps[slot])
+                }));
+                row
+            });
+            key[1..].sort_unstable();
+            let seen = self.seen_position_scores.as_mut().unwrap();
+            if seen.get(&key).is_some_and(|&old| old >= t.power) { return f64::NEG_INFINITY; }
+            if seen.len() >= 512 { seen.clear(); }
+            seen.insert(key, t.power);
+        }
+        self.position_bounds = Some((upper, FormationBounds {
+            members: members.try_into().unwrap(),
+            snapshots: snaps.try_into().unwrap(),
+            scores,
+            refined: true,
+        }));
+        upper
+    }
     fn interval(&mut self, team: &Team, _t: Totals) -> (f64, f64) {
         self.formation_bounds = None;
         if self
@@ -2399,6 +2550,15 @@ impl Objective for Combined<'_, '_> {
             .any(|known| known.members == team.members && known.snaps == team.snaps)
         {
             return (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        }
+        if let Some((upper, bounds)) = &self.position_bounds {
+            self.formation_bounds = Some(FormationBounds {
+                members: team.members.as_slice().try_into().unwrap(),
+                snapshots: team.snaps.as_slice().try_into().unwrap(),
+                scores: bounds.scores.clone(),
+                refined: bounds.refined,
+            });
+            return (0.0, *upper);
         }
         if self.roster != team.members {
             return (0.0, f64::INFINITY);
@@ -2500,6 +2660,32 @@ impl Objective for Combined<'_, '_> {
             Err(error) => Err(error),
         }
     }
+}
+
+// Use the same proof for a single chart and for a section reference. The
+// regular single-chart interface expects the original per-song score detail.
+pub(super) fn single_just(mut input: Input<'_>) -> Result<search::Output, String> {
+    fn unpack(mut hit: Hit) -> Hit {
+        hit.detail = hit.detail["songs"][0]["detail"].take();
+        hit
+    }
+    let music = std::slice::from_ref(input.env.music.unwrap());
+    let mut callback = input.on_candidate.take();
+    let mut publish = |hits: &[Hit]| {
+        if let Some(send) = callback.as_mut() {
+            let songs: Vec<_> = hits.iter().cloned().map(unpack).collect();
+            send(&songs);
+        }
+    };
+    let mut result = search_shared(SharedInput {
+        env: input.env, charts: std::slice::from_mut(input.chart), music, seeds: input.seeds,
+        k: input.k, deadline: input.deadline, initial: input.initial, shard: input.shard,
+        min_combo_bonus: input.min_combo_bonus, cooperative_floor: input.cooperative_floor,
+        seeded: false, defer_warm_start: false, floor: input.floor, on_candidate: Some(&mut publish),
+        sections: None, section_reference: true, proof: None,
+    })?;
+    result.hits = result.hits.into_iter().map(unpack).collect();
+    Ok(result)
 }
 
 fn wrap_single_score(mut hit: Hit) -> Hit {
@@ -2656,11 +2842,11 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
     let mut early = None;
     if !resumed && !seeded && !defer_warm_start && !weighted_scout && sections.is_none() {
         let mut sole_formation = false;
-        if initial.is_empty() && k == 1 && charts.len() >= 8 && env.window_policy.is_some()
+        if initial.is_empty() && k == 1 && charts.len() >= 2 && env.window_policy.is_some()
             && !locked
             && seeds.is_empty() && charts.iter().all(|chart| chart.accuracy.great == 0.0
                 && chart.accuracy.miss_every == 0 && chart.setup.missions.iter().all(|&mission| mission == 3)) {
-            let scout = search_scored(Input {
+            let scout = search_levels(Input {
                 env: Environment { master: env.master, player: env.player, members: env.members,
                     snaps: env.snaps, music: Some(&music[0]), constraints: env.constraints.clone(),
                     now: env.now, generation: env.generation, window_policy: env.window_policy },
@@ -2669,7 +2855,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                 seed_variant: None, defer_scores: false,
                 cooperative_floor: false, min_combo_bonus, seeded: false, shard: None,
                 floor: f64::NEG_INFINITY, on_candidate: None, progress: None,
-            }, &[])?;
+            }, None, &[], None, false)?;
             if let Some(hit) = scout.hits.first() { initial.push(hit.team.clone()); }
         }
         let custom_score_seed = !charts[0].luck && (charts[0].accuracy.great > 0.0
@@ -2678,7 +2864,12 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             && (!gekiso::uses_full_replay(env.master, &charts[0], &seeds) || custom_score_seed)
             && !locked && deadline - started >= 80.0
         {
-            let scout = crate::progress::with_callback(None, || search_scored(Input {
+            // This pass supplies only a legal starting formation. The full
+            // physical search below certifies it together with all other decks.
+            let scout_budget = if custom_score_seed { 950.0 }
+                else if section_reference && env.window_policy.is_some() { 600.0 }
+                else { 260.0 };
+            let scout = crate::progress::with_callback(None, || search_levels(Input {
                 env: Environment {
                     master: env.master, player: env.player, members: env.members, snaps: env.snaps,
                     music: Some(&music[0]), constraints: env.constraints.clone(), now: env.now,
@@ -2689,7 +2880,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                 criterion: Criterion::Mean,
                 k: 1,
                 min_combo_bonus,
-                deadline: started + ((deadline - started) * 0.25).min(160.0),
+                deadline: started + ((deadline - started) * 0.25).min(scout_budget),
                 initial: Vec::new(),
                 seed_only: false,
                 seed_variant: None,
@@ -2700,7 +2891,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                 floor: f64::NEG_INFINITY,
                 on_candidate: None,
                 progress: None,
-            }, &[]))?;
+            }, None, &[], None, false))?;
             // The physical-position proof evaluates this formation again.
             if let Some(hit) = scout.hits.into_iter().next() {
                 initial.push(hit.team.clone());
@@ -2971,11 +3162,28 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             !resumed && !seeded && !defer_warm_start && current.len() < k,
             weighted_scout && deadline == f64::INFINITY && !env.constraints.no_snaps && env.snaps.len() >= 10,
             cooperative_floor,
-            sections.is_none() && !section_reference && !fixed_pairs,
+            !fixed_pairs,
         );
         objective.k = k;
         objective.section_reference = section_reference;
+        if k == 1 && (section_reference || sections.is_none()) && !objective.team_filter && env.constraints.skill_roles.is_none()
+            && objective.deferred_just_positions()
+        {
+            objective.seen_position_scores = Some(HashMap::default());
+        }
         objective.fixed_pairs = fixed_pairs;
+        if k == 1 && sections.is_none() && objective.replay_positions() && !objective.team_filter
+            && env.constraints.skill_roles.is_none() && objective.dominance_power.len() == 1
+            && objective.songs.iter().all(|song| {
+                let skill = song.weights.iter().copied().fold(0.0, f64::max) * 5.0;
+                song.replay_bound.as_ref().is_some_and(|bound| bound.score(Totals {
+                    power: song.power_cap, skill, ..Totals::default()
+                }) < i32::MAX as f64)
+            })
+        {
+            objective.seen_position_scores = Some(HashMap::default());
+            objective.replay_programs = Some((conversion_masks(env.master).into_keys().collect(), HashMap::default()));
+        }
         objective.floor = sections.map_or_else(
             || current.get(k - 1).map_or(floor, |hit| hit.key.max(floor)),
             sections::Plan::pruning_floor,
@@ -3307,6 +3515,22 @@ impl Kernel<'_> {
         })
     }
 
+    fn position_mean_upper(&mut self, team: &Team, power: f64) -> Option<f64> {
+        let mut converters = 0;
+        for (&member, &snap) in team.members.iter().zip(&team.snaps) {
+            self.prepare_bound_actor(member, snap);
+            converters += usize::from(self.bound_converters[self.slot_index(member, snap)]);
+        }
+        // A single converter has no competing owner. With more, use the
+        // assignment envelope across every possible conversion order.
+        if converters > 1 { return None; }
+        // The compiled base includes GK command accumulation error. Each
+        // ordinary skill occupies each event exactly 24 times in the mean.
+        let compiled = self.deterministic_upper(team)?;
+        let slots: Vec<_> = team.members.iter().zip(&team.snaps)
+            .map(|(&m, &s)| Arc::new(self.slot(m, s).clone())).collect();
+        compiled.position_mean(self.master, self.chart, &slots, power, false)
+    }
     fn shared_mean_upper(
         &mut self,
         team: &Team,

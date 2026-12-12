@@ -311,7 +311,12 @@ impl Engine {
             return Err("shared-seed-invalid".into());
         }
         let limits = constraints(&self.master, &request["constraints"], &cards.members, &cards.snaps);
-        let physical = reference_proof.is_some() || gekiso_objective::locked_roster(&limits).is_some();
+        let physical = reference_proof.is_some() || gekiso_objective::locked_roster(&limits).is_some()
+            || master::int(&goal["seeds"]) <= 0 && (
+                charts.iter().all(|chart| gekiso_objective::physical_just(chart, crate::objectives::Criterion::Mean, &[]))
+                || minimum_just_window.is_none()
+                    && charts.iter().all(|chart| gekiso_objective::physical_replay(chart, crate::objectives::Criterion::Mean, &[]))
+            );
         let output = gekiso_objective::search_shared(gekiso_objective::SharedInput {
             env: gekiso_objective::Environment {
                 master,

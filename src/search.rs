@@ -43,6 +43,17 @@ pub struct JointTarget {
 pub trait Objective {
     /// Fixed physical slots can score differently even after all activation orders are averaged.
     fn physical_positions(&self) -> bool { false }
+    /// The assignment tree bounds every fixed-leader permutation together.
+    fn defer_positions(&self) -> bool { false }
+    /// Called with the prepared roster before expanding all surviving positions.
+    fn position_bound(&mut self, _members: &[usize], _snaps: &[i32], _totals: Totals) -> f64 {
+        f64::INFINITY
+    }
+    /// Whether these bindings induce identical score programs up to seat order.
+    fn same_position_program(&self, _a: &Team, _b: &Team) -> bool { false }
+    fn position_just_counts(&self, _members: &[usize], _snaps: &[i32]) -> Option<Vec<[i32; 3]>> { None }
+    fn position_ceilings(&self) -> Vec<f64> { Vec::new() }
+    fn use_position_ceilings(&mut self, _team: &Team, _ceilings: &[f64]) {}
     fn prefer_leader(&self, leader: usize) -> f64 { self.prefer_member(leader) }
     fn retain_budget_bound(&self) -> bool { true }
     fn has_team_filter(&self) -> bool {
@@ -672,10 +683,18 @@ impl Members {
     }
 }
 const NONE: f64 = -1e15;
+// A deferred group owns its original powers and ceilings. Snapshot domains
+// and their scratch tables may already be gone when the group is revisited.
+struct PendingLayouts {
+    candidate: Candidate,
+    ceilings: Vec<f64>,
+    next: usize,
+}
 /// Owned work for one immutable search domain. Only completed branches and
 /// settled formations enter the checkpoint. Retained hits justify its cuts.
 #[derive(Default)]
 pub(crate) struct Proof {
+    pending: Vec<PendingLayouts>,
     started: bool,
     leaders: HashSet<usize>,
     rosters: HashSet<[usize; 5]>,
@@ -741,6 +760,7 @@ struct Runner<'a, O: Objective + ?Sized> {
     profiles: HashMap<usize, Arc<LeaderProfile>>,
     frontier: Frontier,
     candidates: Vec<Candidate>,
+    pending: Vec<PendingLayouts>,
     hits: Vec<Hit>,
     hit_keys: Vec<String>,
     option_scratch: [Vec<i32>; 5],
@@ -1118,6 +1138,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 sorted: Vec::new(),
             },
             candidates: Vec::new(),
+            pending: Vec::new(),
             hits: Vec::new(),
             hit_keys: Vec::new(),
             option_scratch: std::array::from_fn(|_| Vec::new()),
@@ -2345,7 +2366,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 return Ok(());
             }
 
-            if self.input.objective.physical_positions() {
+            if self.input.objective.physical_positions() && !self.defer_positions() {
                 for order in crate::live::orders().iter().filter(|order| order[0] == 0) {
                     if self.timed_out || self.expired() {
                         self.interrupt_evaluation();
@@ -2788,6 +2809,12 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         totals
     }
 
+    fn defer_positions(&self) -> bool {
+        self.input.owns.is_none()
+            && self.input.objective.physical_positions()
+            && self.input.objective.defer_positions()
+    }
+
     fn candidate(
         &mut self,
         a: &mut Assignment,
@@ -2796,17 +2823,101 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
     ) -> Result<(), String> {
         if self.input.constraints.min_bonus.is_some_and(|min| totals.bonus < min)
             || self.input.constraints.max_bonus.is_some_and(|max| totals.bonus > max) { return Ok(()); }
+        if self.defer_positions() {
+            let upper = self.input.objective.position_bound(&a.team, &picks, totals);
+            if upper < self.assignment_limit(a) || self.cannot_improve_set(a, upper) { return Ok(()); }
+            // Get one exact lower bound immediately, then spend the remaining
+            // 23 replays only on formations still competitive after the search.
+            if self.input.streaming && !self.team_filter && !self.input.objective.ranked_bounds()
+                && self.input.k == 1 && upper.is_finite() && self.pending.len() < 512
+            {
+                let team = Team { members: a.team.clone(), snaps: picks };
+                self.position_candidate(a, team.clone(), totals, [0, 1, 2, 3, 4])?;
+                if !self.timed_out && !self.cannot_improve_set(a, upper) {
+                    let slot_powers = team.members.iter().enumerate().map(|(slot, &member)| {
+                        let snap = team.snaps[slot];
+                        let column = if snap < 0 { self.width - 1 } else { snap as usize };
+                        a.base_power[slot] + self.snap_power[member * self.width + column]
+                    }).collect();
+                    // The first visit need not have the best power for this
+                    // exact skill program. Retire weaker pending copies, even
+                    // when the stronger binding appears later in the tree.
+                    self.pending.retain(|prior| {
+                        let old = &prior.candidate;
+                        old.power >= totals.power || old.team.members != team.members
+                            || !self.input.objective.same_position_program(&old.team, &team)
+                    });
+                    self.pending.push(PendingLayouts {
+                        candidate: Candidate {
+                            set_key: a.set_key.clone(), team, power: totals.power, slot_powers,
+                            totals, low: f64::NEG_INFINITY, high: upper,
+                        },
+                        ceilings: self.input.objective.position_ceilings(),
+                        next: 1,
+                    });
+                }
+                return Ok(());
+            }
+            for order in crate::live::orders().iter().filter(|order| order[0] == 0) {
+                if self.timed_out || self.expired() {
+                    self.interrupt_evaluation();
+                    break;
+                }
+                let team = Team {
+                    members: order.map(|slot| a.team[slot]).to_vec(),
+                    snaps: order.map(|slot| picks[slot]).to_vec(),
+                };
+                self.position_candidate(a, team, totals, *order)?;
+            }
+            Ok(())
+        } else {
+            let team = Team { members: a.team.clone(), snaps: picks };
+            self.position_candidate(a, team, totals, [0, 1, 2, 3, 4])
+        }
+    }
+    fn finish_layouts(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() { return Ok(()); }
+        self.pending.sort_by(|a, b| a.candidate.high.total_cmp(&b.candidate.high));
+        while let Some(mut group) = self.pending.pop() {
+            let source = &group.candidate;
+            for order in crate::live::orders().iter().filter(|o| o[0] == 0).skip(group.next) {
+                if self.cannot_improve(source.high) { break; }
+                if self.timed_out || self.expired() {
+                    self.interrupt_evaluation();
+                    self.pending.push(group);
+                    return Ok(());
+                }
+                let mut row = source.clone();
+                row.team.members = order.map(|i| source.team.members[i]).to_vec();
+                row.team.snaps = order.map(|i| source.team.snaps[i]).to_vec();
+                row.slot_powers = order.map(|i| source.slot_powers[i]).to_vec();
+                self.input.objective.use_position_ceilings(&row.team, &group.ceilings);
+                self.stats.candidates += 1;
+                self.retain(row, None)?;
+                if self.timed_out {
+                    self.unexplored = self.unexplored.max(source.high);
+                    self.pending.push(group);
+                    return Ok(());
+                }
+                group.next += 1;
+            }
+        }
+        Ok(())
+    }
+    fn position_candidate(
+        &mut self,
+        a: &mut Assignment,
+        team: Team,
+        totals: Totals,
+        order: [usize; 5],
+    ) -> Result<(), String> {
         if let Some(proof) = &self.proof {
-            if self.timed_out || proof.settled.get(a.team.as_slice())
-                .is_some_and(|rows| rows.contains(picks.as_slice()))
+            if self.timed_out || proof.settled.get(team.members.as_slice())
+                .is_some_and(|rows| rows.contains(team.snaps.as_slice()))
             {
                 return Ok(());
             }
         }
-        let team = Team {
-            members: a.team.clone(),
-            snaps: picks,
-        };
         if let Some(floor)=self.input.objective.ranked_bounds().then(||self.rank_limit()).flatten() {
             if let Some(upper) = self.input.objective.leaf_rank_upper(&team, totals) {
                 if self.rank_pruned(upper,floor) {
@@ -2840,7 +2951,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             .iter()
             .enumerate()
             .map(|(slot, &i)| {
-                a.base_power[slot]
+                a.base_power[order[slot]]
                     + self.snap_power[i * self.width
                         + if team.snaps[slot] < 0 {
                             self.width - 1
@@ -4225,6 +4336,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         }
         let resumed = self.proof.as_ref().is_some_and(|proof| proof.started);
         if resumed {
+            self.pending = std::mem::take(&mut self.proof.as_mut().unwrap().pending);
             self.hits = std::mem::take(&mut self.proof.as_mut().unwrap().hits);
             for hit in &self.hits {
                 let key = self.set_key(&hit.team.members);
@@ -4586,6 +4698,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
                 self.member_bonus[leader],
             )?;
         }
+        self.finish_layouts()?;
         if !self.input.streaming {
             let threshold = self.limit();
             let mut pool = std::mem::take(&mut self.candidates);
@@ -4646,6 +4759,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         }
         self.stats.elapsed_ms = (self.input.now)() - self.started;
         if let Some(proof) = &mut self.proof {
+            proof.pending = std::mem::take(&mut self.pending);
             proof.hits.clone_from(&self.hits);
         }
         Ok(Output {

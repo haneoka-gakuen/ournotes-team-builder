@@ -3,7 +3,7 @@ use super::core::{self, Combo};
 use crate::{master::LiveTables, num::f};
 use std::{cell::{Cell, RefCell}, ops::{Deref, DerefMut, Index, IndexMut}, rc::Rc, sync::Arc};
 use rustc_hash::FxHashMap;
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Hash, PartialEq, Eq)]
 pub struct FactorCommand {
     pub time: i32,
     pub owner: i32,
@@ -592,6 +592,35 @@ impl<'a> Incremental<'a> {
             pending_fixed: None,
             rank_bonus: 0,
         }
+    }
+    pub(crate) fn restart_segment(&mut self, factors: Factors, notes: usize, combo_input: usize, previous: i32) {
+        debug_assert!(self.shared_notes.is_some());
+        for (chunk, occupied) in self.occupied.iter_mut().enumerate() {
+            let mut frames = std::mem::take(occupied);
+            while frames != 0 {
+                let at = frames.trailing_zeros() as usize;
+                frames &= frames - 1;
+                if !self.factors[chunk][at].is_empty() {
+                    Rc::make_mut(&mut self.factors[chunk])[at].clear();
+                    Rc::make_mut(&mut self.diffs[chunk])[at] = Diff::default();
+                }
+                if self.note_scores[chunk][at] != 0 {
+                    Rc::make_mut(&mut self.note_scores[chunk])[at] = 0;
+                }
+            }
+        }
+        self.added = -1;
+        self.previous = previous;
+        self.last_command = -1;
+        self.last_factor_frame = -1;
+        self.fixed.clear();
+        self.pending_fixed = None;
+        self.delivered_notes = notes;
+        self.score = 0;
+        self.rank_bonus = 0;
+        self.calculator.factors = factors;
+        self.calculator.memo_dirty = true;
+        self.calculator.combo_input = combo_input;
     }
     pub(crate) fn use_shared_notes(&mut self, notes: Rc<SharedScoreNotes>) {
         if self.shared_notes.is_none() {

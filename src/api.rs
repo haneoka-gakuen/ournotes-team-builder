@@ -1821,7 +1821,12 @@ impl Engine {
         let seeds: Vec<i32> = (0..seed_count).collect();
         let criterion = Criterion::from_value(&goal["criterion"]);
         let constraints = constraints(&self.master, &request["constraints"], &cards.members, &cards.snaps);
-        let physical = gekiso_objective::locked_roster(&constraints).is_some() && master::rows(&goal["opponents"]).is_empty();
+        let minimum_just_window = crate::just_window::Policy::read(goal)?;
+        let checks_layouts = minimum_just_window.is_none() && gekiso_objective::physical_replay(&chart, criterion, &seeds)
+            || !gekiso::uses_full_replay(&self.master, &chart, &seeds) && gekiso_objective::physical_just(&chart, criterion, &seeds);
+        let physical = master::rows(&goal["opponents"]).is_empty()
+            && (gekiso_objective::locked_roster(&constraints).is_some()
+                || request["seedOnly"] != true && checks_layouts);
         let k = master::number(&request["k"], 1.0).max(1.0) as usize;
         let deadline = request["deadline"].as_f64().unwrap_or_else(|| {
             request["timeLimitMs"]
@@ -1838,7 +1843,6 @@ impl Engine {
             ))
         };
         chart.music_type = music.music_type;
-        let minimum_just_window = crate::just_window::Policy::read(goal)?;
         let floor = if minimum_just_window.is_some() { f64::NEG_INFINITY } else {
             request["floors"][format!("{song_id}:{difficulty}")].as_f64().unwrap_or(f64::NEG_INFINITY)
         };
