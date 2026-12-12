@@ -15,6 +15,44 @@ pub(super) struct Rules {
     pub(super) reductions: Vec<Vec<Reduction>>,
 }
 
+/// Tracks whether an extension of a partially assigned team can repair a
+/// combo break. It applies even when every skill order survives the song.
+pub(super) struct BreakDomain {
+    members: Vec<bool>,
+    snapshots: Vec<Vec<bool>>,
+    roster: [usize; 5],
+    remaining: [bool; 6],
+}
+
+impl BreakDomain {
+    pub(super) fn new(rules: &Rules) -> Self {
+        Self {
+            members: rules.members.iter().map(|member| member.conversion > 0).collect(),
+            snapshots: rules.snaps.iter().map(|row| row.iter().map(|snap| snap.conversion > 0).collect()).collect(),
+            roster: [usize::MAX; 5],
+            remaining: [true; 6],
+        }
+    }
+
+    fn converts(&self, member: usize, snap: i32) -> bool {
+        self.members[member] || (snap >= 0 && self.snapshots[snap as usize].get(member).copied().unwrap_or(false))
+    }
+
+    pub(super) fn prepare(&mut self, members: &[usize], options: &[Vec<i32>]) {
+        self.roster.copy_from_slice(members);
+        self.remaining[5] = false;
+        for slot in (0..5).rev() {
+            self.remaining[slot] = self.remaining[slot + 1]
+                || options[slot].iter().any(|&snap| self.converts(members[slot], snap));
+        }
+    }
+
+    pub(super) fn preserves(&self, members: &[usize], assigned: &[i32], fixed: usize) -> bool {
+        (fixed == 5 || self.roster == members && !self.remaining[fixed])
+            && (0..fixed).all(|slot| !self.converts(members[slot], assigned[slot]))
+    }
+}
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) struct Protection {
     pub(super) healing: i64,

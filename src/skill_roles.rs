@@ -121,6 +121,7 @@ impl Limits {
         } else {
             vec![1, 2, 3]
         };
+        let active = bounds.iter().fold(0, |mask, &(bit, _, _)| mask | bit);
         let masks = members
             .iter()
             .map(|member| {
@@ -166,7 +167,7 @@ impl Limits {
                                         },
                                     )
                                 });
-                        member_roles | (snap_roles << 4)
+                        (member_roles | (snap_roles << 4)) & active
                     })
                     .collect()
             })
@@ -180,6 +181,40 @@ impl Limits {
         } else {
             snap as usize
         }]
+    }
+    /// Remove choices that cannot meet a lower or upper role count, even if
+    /// every other slot can independently use its best remaining witness.
+    pub(crate) fn restrict(&self, members: &[usize], options: &mut [Vec<i32>]) -> bool {
+        loop {
+            let envelopes: [(u8, u8); 5] = std::array::from_fn(|i| {
+                options[i].iter().map(|&snap| self.mask(members[i], snap))
+                    .fold((u8::MAX, 0), |(all, any), mask| (all & mask, any | mask))
+            });
+            let (mut require, mut forbid) = ([0; 5], [0; 5]);
+            for &(bit, min, max) in &self.bounds {
+                let low = envelopes.iter().filter(|&&(all, _)| all & bit != 0).count() as u8;
+                let high = envelopes.iter().filter(|&&(_, any)| any & bit != 0).count() as u8;
+                if low > max || high < min { return false; }
+                for (i, &(all, any)) in envelopes.iter().enumerate() {
+                    if (all ^ any) & bit == 0 { continue; }
+                    if low == max { forbid[i] |= bit; }
+                    if high == min { require[i] |= bit; }
+                }
+            }
+            let mut changed = false;
+            for (i, choices) in options.iter_mut().enumerate() {
+                if choices.is_empty() { return false; }
+                if require[i] | forbid[i] == 0 { continue; }
+                let previous = choices.len();
+                choices.retain(|&snap| {
+                    let mask = self.mask(members[i], snap);
+                    mask & (require[i] | forbid[i]) == require[i]
+                });
+                if choices.is_empty() { return false; }
+                changed |= choices.len() != previous;
+            }
+            if !changed { return true; }
+        }
     }
     pub(crate) fn prepare_domain(&self, members: &[usize], options: &[Vec<i32>]) -> Domain {
         let bounds = self.bounds.iter().map(|&(bit, minimum, maximum)| {

@@ -101,6 +101,24 @@ struct PartialPower {
     cap: f64,
     suffix: Vec<[f64; 6]>,
 }
+impl PartialPower {
+    fn new(song: usize, cap: f64, values: &[f64], groups: &[Vec<usize>]) -> Self {
+        let mut suffix = vec![[f64::NEG_INFINITY; 6]; groups.len() + 1];
+        suffix[groups.len()][0] = 0.0;
+        for index in (0..groups.len()).rev() {
+            suffix[index] = suffix[index + 1];
+            let value = groups[index].iter().map(|&member| values[member]).fold(f64::NEG_INFINITY, f64::max);
+            for count in 1..=5 {
+                let previous = suffix[index + 1][count - 1];
+                if previous.is_finite() { suffix[index][count] = suffix[index][count].max((previous + value).next_up()); }
+            }
+        }
+        Self { song, cap, suffix }
+    }
+    fn bound(&self, values: &[f64], members: &[usize], from: usize, left: usize) -> f64 {
+        members.iter().fold(self.suffix[from][left], |sum, &member| (sum + values[member]).next_up())
+    }
+}
 fn linear_groups(songs: &[SongObjective<'_>]) -> Vec<LinearGroup> {
     if songs.iter().any(|song| song.linear.is_none_or(|(base, scale)| {
         !base.is_finite() || base < 0.0 || !scale.is_finite() || scale < 0.0
@@ -150,6 +168,12 @@ struct Combined<'a> {
     min_combo: i32,
     event: bool,
     prune_chart_replay: bool,
+    ordinary_event: bool,
+    event_snap_dominance: bool,
+    event_other_snap: Vec<f64>,
+    event_programs: Vec<u32>,
+    event_bonus_floor: Option<(u64, Option<f64>)>,
+    ordinary_cutoff: Option<[f64; 3]>,
     song_evaluations: u64,
     skipped_song_evaluations: u64,
     replay_order: Vec<usize>,
@@ -261,9 +285,7 @@ impl Combined<'_> {
         if self.partial_power.is_empty() || self.joint_frontiers.is_empty() { return None; }
         let mut ratio = 0.0_f64;
         for power in &self.partial_power {
-            let cap = members.iter().fold(power.suffix.get(from)?[left], |sum, &member| {
-                (sum + self.songs[power.song].domain_power[member]).next_up()
-            });
+            let cap = power.bound(&self.songs[power.song].domain_power, members, from, left);
             if !cap.is_finite() { return None; }
             if power.cap > 0.0 { ratio = ratio.max((cap / power.cap).next_up().min(1.0)); }
         }
@@ -334,13 +356,14 @@ impl Combined<'_> {
         )
     }
     fn program_domains(&mut self, members: &[usize], options: &[Vec<i32>], refined: bool) -> Option<Vec<Vec<Vec<i32>>>> {
-        if self.event { return None; }
+        if self.event && !self.ordinary_event { return None; }
         let mut combined: Option<Vec<Vec<Vec<i32>>>> = None;
         for song in &mut self.songs {
             let next = if refined { song.objective.refine_assignment_domains(members, options) }
                 else { song.objective.assignment_domains(members, options) };
             let Some(next) = next else { continue; };
             if let Some(groups) = &mut combined {
+                if *groups == next { continue; }
                 for (row, next) in groups.iter_mut().zip(next) {
                     *row = row.iter().flat_map(|group| next.iter().filter_map(|other| {
                         let shared: Vec<_> = group.iter().copied().filter(|snap| other.contains(snap)).collect();
@@ -370,7 +393,8 @@ impl Combined<'_> {
         let width = self.snaps.len() + 1;
         let mut sum = 0.0_f64;
         let mut power_sum = 0.0_f64;
-        let score_tie = self.plan.as_ref().is_some_and(Plan::score_tie);
+        let score_tie = self.ordinary_cutoff.is_some() || self.plan.as_ref().is_some_and(Plan::score_tie);
+        let mut ordinary_sums = self.ordinary_cutoff.map(|_| [0.0; 3]);
         let mut rank_sums = self.reward_cutoff.as_ref().map(|_| [0.0_f64; 3]);
         let event_bonus = self.prune_chart_replay.then(|| {
             if let Some(bonus) = self.songs[0].prefix_bonus(members, &assigned[..from]) { return bonus; }
@@ -427,9 +451,9 @@ impl Combined<'_> {
             if let Some(bonus) = event_bonus { t.bonus = bonus; }
             power_sum = (power_sum + t.power).next_up();
             if score_tie { song.ranking_totals = t; }
-            let ranked = rank_sums.as_ref().and_then(|_| {
+            let ranked = (rank_sums.is_some() || ordinary_sums.is_some()).then(|| {
                 song.objective.ranked_assignment_upper(members, t, assigned, from)
-            });
+            }).flatten();
             let mut bound = match ranked {
                 Some(levels) if event_bonus.is_some() => levels[0],
                 Some(levels) => levels[0].min(song.objective.bound(t)),
@@ -440,6 +464,13 @@ impl Combined<'_> {
                 bound = bound.min(value);
             }
             sum = (sum + bound).next_up();
+            if let (Some(sums), Some(levels)) = (&mut ordinary_sums, ranked) {
+                // score_team accumulates chart means in this same order. IEEE
+                // addition and division preserve component-wise upper bounds.
+                sums[0] += bound;
+                sums[1] += levels[1];
+                sums[2] += levels[2];
+            } else { ordinary_sums = None; }
             if let (Some(sums), Some(levels)) = (&mut rank_sums, ranked) {
                 for (sum, &upper) in sums[1..].iter_mut().zip(&levels[1..]) {
                     *sum = (*sum + upper).next_up();
@@ -449,6 +480,16 @@ impl Combined<'_> {
             }
         }
         let bound = joint.min((sum / self.songs.len() as f64).next_up());
+        if let (Some(sums), Some(floor)) = (ordinary_sums, self.ordinary_cutoff) {
+            let count = self.songs.len() as f64;
+            let mut bounds = sums.map(|value| value / count);
+            if bounds[0] == floor[0] && bounds[1] == floor[1] && bounds[2] >= floor[2] {
+                let mean = self.songs.iter_mut().map(|song| song.objective.ranking_score_upper(
+                    members, song.ranking_totals, assigned, from).unwrap_or(f64::INFINITY)).sum::<f64>() / count;
+                bounds[2] = bounds[2].min(mean);
+            }
+            if bounds < floor { return self.floor.next_down(); }
+        }
         // Event bonus uses the same integer basis points on every chart of this event.
         if self.bonus_without_ties() {
             return bound.floor();
@@ -488,7 +529,8 @@ impl Objective for Combined<'_> {
     }
     fn prepare_leader(&mut self, leader: usize) { self.leader = leader; }
     fn needs_power_cap(&self) -> bool {
-        self.joint_linear() && self.songs.iter().all(|song| song.objective.needs_power_cap())
+        (self.joint_linear() || self.event_snap_dominance)
+            && self.songs.iter().all(|song| song.objective.needs_power_cap())
     }
     fn prepare_dominance(&mut self, _power_cap: f64) {
         for song in &mut self.songs { song.objective.prepare_dominance(song.cap); }
@@ -568,6 +610,10 @@ impl Objective for Combined<'_> {
     fn observe_hits(&mut self, hits: &[search::Hit]) {
         let hit = hits.get(self.k - 1);
         self.floor = hit.map_or(f64::NEG_INFINITY, |hit| hit.key);
+        self.ordinary_cutoff = hit.filter(|_| self.ordinary_event).map(|hit| {
+            let tie = self.tie_rank(hit);
+            [hit.key, tie[0], tie[1]]
+        });
         self.reward_cutoff = self.reward_grid.and_then(|grid| {
             let ranks = crate::reward_plan::ranking(&hit?.detail["rewardRanking"])?;
             let rewards = self.plan.as_ref().unwrap().levels.len();
@@ -603,15 +649,23 @@ impl Objective for Combined<'_> {
         self.songs.iter().all(|s| s.objective.canonical_leader())
     }
     fn preserve_snap_options(&self) -> bool {
-        self.event || self.songs.iter().any(|song| song.unbounded)
+        self.event && !self.event_snap_dominance || self.songs.iter().any(|song| song.unbounded)
     }
     fn conditional_snap_dominance(&self) -> bool {
-        !self.event && !self.songs.iter().any(|song| song.unbounded)
+        !self.preserve_snap_options()
+    }
+    fn bonus_snapshot_programs(&self) -> bool { !self.event_programs.is_empty() }
+    fn snap_program_class(&mut self, member: usize, snap: i32) -> Option<(u32, u8)> {
+        let column = if snap < 0 { self.snaps.len() } else { snap as usize };
+        self.event_programs.get(member * (self.snaps.len() + 1) + column).map(|&class| (class, 0))
     }
     fn snap_dominance(&mut self, member: usize, snap: i32) -> Vec<f64> {
         let width = self.snaps.len() + 1;
         let col = if snap < 0 { width - 1 } else { snap as usize };
         let mut values = Vec::new();
+        if self.event_snap_dominance {
+            values.push(if snap < 0 { 0.0 } else { self.event_other_snap[snap as usize] });
+        }
         for index in 0..self.songs.len() {
             let song = &mut self.songs[index];
             if self.program_groups[index] == index { values.extend(song.objective.snap_dominance(member, snap)); }
@@ -663,6 +717,20 @@ impl Objective for Combined<'_> {
             .map(|song| song.objective.snap_bonus(s))
             .fold(0.0, f64::max)
     }
+    fn bonus_floor(&mut self, limit: f64) -> Option<f64> {
+        if !self.ordinary_event || !limit.is_finite() || limit <= 0.0 { return None; }
+        if let Some((key, floor)) = self.event_bonus_floor {
+            if key == limit.to_bits() { return floor; }
+        }
+        // At least one chart must reach the average. Allow for rounding when
+        // the independently settled chart rewards are summed into the mean.
+        let threshold = (limit * (1.0 - 2.0 * self.songs.len() as f64 * f64::EPSILON)).next_down();
+        let floor = self.songs.iter_mut().try_fold(f64::INFINITY, |min, song| {
+            song.objective.bonus_floor(threshold).map(|floor| min.min(floor))
+        });
+        self.event_bonus_floor = Some((limit.to_bits(), floor));
+        floor
+    }
     fn product_base(&self) -> Option<f64> {
         self.affine
     }
@@ -700,6 +768,10 @@ impl Objective for Combined<'_> {
         self.joint_frontiers.clear();
         self.partial_power.clear();
         self.joint_zero = false;
+        if self.ordinary_event && self.songs.iter().all(|song| song.domain_power.len() == self.members.len()) {
+            self.partial_power = self.songs.iter().enumerate().filter(|(index, _)| self.power_groups[*index] == *index)
+                .map(|(index, song)| PartialPower::new(index, song.cap, &song.domain_power, groups)).collect();
+        }
         if !self.joint_linear()
             || self
                 .songs
@@ -773,18 +845,7 @@ impl Objective for Combined<'_> {
                 lines
             }).collect();
             self.partial_power = self.linear_groups.iter().map(|group| {
-                let mut suffix = vec![[f64::NEG_INFINITY; 6]; groups.len() + 1];
-                suffix[groups.len()][0] = 0.0;
-                for index in (0..groups.len()).rev() {
-                    suffix[index] = suffix[index + 1];
-                    let value = groups[index].iter().map(|&member| self.songs[group.song].domain_power[member])
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    for count in 1..=5 {
-                        let previous = suffix[index + 1][count - 1];
-                        if previous.is_finite() { suffix[index][count] = suffix[index][count].max((previous + value).next_up()); }
-                    }
-                }
-                PartialPower { song: group.song, cap: caps[group.song], suffix }
+                PartialPower::new(group.song, caps[group.song], &self.songs[group.song].domain_power, groups)
             }).collect();
         }
         self.joint_members = (0..self.members.len())
@@ -815,9 +876,7 @@ impl Objective for Combined<'_> {
     fn prepare_member_domains_at(&mut self, leader: usize, _power: &[f64], options: &[Vec<i32>]) {
         self.leader = leader;
         self.joint_zero = false;
-        if !self.joint_linear() {
-            return;
-        }
+        if !self.joint_linear() && !self.ordinary_event { return; }
         self.domains = options.to_vec();
         let profile = power::leader_profile(self.master, &self.members[leader]);
         let width = self.snaps.len() + 1;
@@ -894,12 +953,26 @@ impl Objective for Combined<'_> {
     fn member_bound_at(
         &mut self,
         members: &[usize],
-        _totals: Totals,
+        totals: Totals,
         left: usize,
         from: usize,
-        _limit: f64,
+        limit: f64,
     ) -> Option<f64> {
-        self.joint_member_bound(members, from, left)
+        if !self.ordinary_event || self.partial_power.is_empty() {
+            return self.joint_member_bound(members, from, left);
+        }
+        let mut sum = 0.0_f64;
+        for (index, song) in self.songs.iter_mut().enumerate() {
+            let group = self.partial_power.iter().find(|group| group.song == self.power_groups[index])?;
+            let power = group.bound(&song.domain_power, members, from, left).min(song.cap);
+            if !(0.0..=i32::MAX as f64).contains(&power) { return None; }
+            let chart_totals = Totals { power, ..totals };
+            let coarse = song.objective.bound(chart_totals);
+            let upper = song.objective.member_bound_at(members, chart_totals, left, from, limit)
+                .map_or(coarse, |value| value.min(coarse));
+            sum = (sum + upper).next_up();
+        }
+        Some((sum / self.songs.len() as f64).next_up())
     }
     fn prepare_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
         self.options = options.to_vec();
@@ -1032,13 +1105,14 @@ impl Objective for Combined<'_> {
         }
     }
     fn assignment_order_bound(&mut self, members: &[usize], _t: Totals, assigned: &[i32], from: usize, limit: f64) -> Option<f64> {
-        if self.event { return None; }
+        if self.event && !self.ordinary_event { return None; }
         let coarse = self.upper(members, assigned, from);
         if coarse < limit { return Some(coarse); }
         let width = self.snaps.len() + 1;
+        let bonus = if self.ordinary_event { self.songs[0].prefix_bonus(members, &assigned[..from])? } else { 0.0 };
         let totals: Vec<_> = self.songs.iter().map(|song| {
-            if let Some(totals) = song.score_prefix_totals(members, assigned, from, width, Some(0.0)) { return totals; }
-            let mut t = Totals::default();
+            if let Some(totals) = song.score_prefix_totals(members, assigned, from, width, Some(bonus)) { return totals; }
+            let mut t = Totals { bonus, ..Totals::default() };
             for (slot, &member) in members.iter().enumerate() {
                 let choices = if slot < from { std::slice::from_ref(&assigned[slot]) } else { self.options[slot].as_slice() };
                 let (mut power, mut skill) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -1081,7 +1155,7 @@ impl Objective for Combined<'_> {
         assigned: &[i32],
         from: usize,
     ) -> Option<f64> {
-        (from == 5 && self.reward_cutoff.is_some()).then(|| self.upper(members, assigned, from))
+        (from == 5 && (self.reward_cutoff.is_some() || self.ordinary_cutoff.is_some())).then(|| self.upper(members, assigned, from))
     }
     fn interval(&mut self, team: &Team, _t: Totals) -> (f64, f64) {
         let fallback = (
@@ -1092,9 +1166,11 @@ impl Objective for Combined<'_> {
             },
             f64::INFINITY,
         );
-        if !self.joint_linear() {
-            return fallback;
-        }
+        if !self.joint_linear() && !self.ordinary_event { return fallback; }
+        let bonus = if self.ordinary_event {
+            team.members.iter().map(|&member| self.songs[0].objective.member_bonus(member)).sum::<f64>()
+                + team.snaps.iter().filter(|&&snap| snap >= 0).map(|&snap| self.songs[0].objective.snap_bonus(snap as usize)).sum::<f64>()
+        } else { 0.0 };
         let width = self.snaps.len() + 1;
         let (mut low, mut high) = (0.0_f64, 0.0_f64);
         let mut exact_zero = true;
@@ -1102,7 +1178,7 @@ impl Objective for Combined<'_> {
             if song.slots.len() != 5 {
                 return fallback;
             }
-            let mut totals = Totals::default();
+            let mut totals = Totals { bonus, ..Totals::default() };
             for (slot, (&member, &snap)) in team.members.iter().zip(&team.snaps).enumerate() {
                 let col = if snap < 0 { width - 1 } else { snap as usize };
                 let power = song.slots[slot][col];
@@ -1117,7 +1193,10 @@ impl Objective for Combined<'_> {
             if totals.power > i32::MAX as f64 {
                 return fallback;
             }
-            let range = song.objective.interval(team, totals);
+            let mut range = song.objective.interval(team, totals);
+            if self.ordinary_event {
+                if let Some(upper) = song.objective.leaf_bound(team, totals) { range.1 = range.1.min(upper); }
+            }
             exact_zero &= range.0 == 0.0 && range.1 == 0.0;
             low = (low + range.0).next_down();
             high = (high + range.1).next_up();
@@ -1270,6 +1349,8 @@ impl Combined<'_> {
             }
             let mut sum = suffix[0];
             let mut checked = 0;
+            let mut ranks = self.ordinary_cutoff.filter(|floor| floor[0] <= *limit)
+                .map(|floor| (floor, vec![[0.0; 3]; chart_count]));
             let rounding = (1.0 + chart_count as f64 * f64::EPSILON).next_up();
             let mean = |sum: f64| ((sum * rounding).next_up() / chart_count as f64).next_up();
             for position in 0..chart_count {
@@ -1280,7 +1361,14 @@ impl Combined<'_> {
                 }
                 let index = if prioritize { self.replay_order[position] } else { position };
                 let song = &mut self.songs[index];
-                let Some(value) = song.objective.event_primary_upper(team, powers[index].total as i32)? else { break; };
+                let value = if let Some((_, rows)) = &mut ranks {
+                    let Some(rank) = song.objective.event_settlement_rank(team, powers[index].total as i32)? else { break; };
+                    rows[index] = rank;
+                    rank[0]
+                } else {
+                    let Some(value) = song.objective.event_primary_upper(team, powers[index].total as i32)? else { break; };
+                    value
+                };
                 if !value.is_finite() || value < 0.0 { break; }
                 if prioritize && caps[index] > 0.0 {
                     let gap = ((caps[index] - value) / caps[index]).clamp(0.0, 1.0);
@@ -1292,8 +1380,14 @@ impl Combined<'_> {
                 sum = ((sum - caps[index]).next_up() + value.min(caps[index])).next_up();
             }
             let upper = mean(sum);
-            if checked == chart_count && upper < *limit {
-                return Ok(search::Evaluation::Pruned(upper));
+            if checked == chart_count {
+                if upper < *limit { return Ok(search::Evaluation::Pruned(upper)); }
+                if let Some((floor, rows)) = ranks {
+                    let rank = std::array::from_fn(|axis| rows.iter().map(|row| row[axis]).sum::<f64>() / chart_count as f64);
+                    if rank < floor || self.k == 1 && rank == floor {
+                        return Ok(search::Evaluation::Pruned(floor[0].next_down()));
+                    }
+                }
             }
         }
         let mut prefix = 0.0_f64;
@@ -1465,6 +1559,7 @@ impl Engine {
                 if let std::borrow::Cow::Owned(projected) = crate::chart::reward_chart(chart, &goal["rewardRoom"])? { *chart = projected; }
             }
         }
+        let ordinary_event = event && !battle && plan.is_none() && goal["measure"] != "challenge-points";
         let mut objectives = Vec::new();
         let mut bases_by_music = rustc_hash::FxHashMap::default();
         let event_member_power: Vec<_> = cards.members.iter()
@@ -1518,7 +1613,7 @@ impl Engine {
                     if let Some(minimum) = crate::just_window::Policy::read(&goal["gekiso"])? { objective.set_min_just_window(minimum)?; }
                     crate::reward_plan::Source::Gekiso(Box::new(objective))
                 } else {
-                    crate::reward_plan::Source::Ordinary(Box::new(EventObjective::new(
+                    let mut event = EventObjective::new(
                         &self.master,
                         &cards.members,
                         &cards.snaps,
@@ -1530,7 +1625,9 @@ impl Engine {
                         0.0,
                         exchange,
                         f64::INFINITY,
-                    )))
+                    );
+                    if ordinary_event { event.track_shared_rank(); }
+                    crate::reward_plan::Source::Ordinary(Box::new(event))
                 };
                 unbounded = match &raw {
                     crate::reward_plan::Source::Ordinary(event) => {
@@ -1732,6 +1829,44 @@ impl Engine {
             && plan.as_ref().is_some_and(|plan| plan.minimum_rank == Some(7));
         let exact_power = objectives.iter().enumerate().all(|(index, song)| power_groups[index] != index
             || song.snap_power.iter().all(|value| value.abs() <= EXACT_POWER_COMPONENT as f64));
+        let event_snap_dominance = ordinary_event && objectives.iter().all(|song| {
+            !song.unbounded && !song.objective.preserve_snap_options() && song.objective.conditional_snap_dominance()
+        });
+        let event_other_snap: Vec<f64> = if event_snap_dominance {
+            let kind = if goal["measure"] == "items" { 0 } else { 1 };
+            cards.snaps.iter().map(|snap| power::snap_event_percent(&route.as_ref().unwrap().effects, snap, kind) as f64).collect()
+        } else { Vec::new() };
+        let mut event_programs = Vec::new();
+        if event_snap_dominance && effects.is_empty() && exact_power {
+            // The shared physical matching maximizes first-chart power. Within
+            // a class every chart has the same delta to that power, program
+            // and secondary bonus for a replacement in this member's slot.
+            'classes: for member in 0..cards.members.len() {
+                let mut classes = rustc_hash::FxHashMap::default();
+                let mut key = Vec::with_capacity(1 + 2 * objectives.len());
+                for column in 0..width {
+                    let snap = if column + 1 == width { -1 } else { column as i32 };
+                    key.clear();
+                    key.push(if snap < 0 { 0 } else { event_other_snap[column].to_bits() });
+                    let index = member * width + column;
+                    let reference = objectives[0].snap_power[index];
+                    for (i, song) in objectives.iter_mut().enumerate() {
+                        let Some((program, 0)) = song.objective.snap_program_class(member, snap) else {
+                            event_programs.clear();
+                            break 'classes;
+                        };
+                        key.push(program as u64);
+                        if power_groups[i] == i { key.push((song.snap_power[index] - reference).to_bits()); }
+                    }
+                    let class = if let Some(&class) = classes.get(&key) { class } else {
+                        let id = classes.len() as u32;
+                        classes.insert(key.clone(), id);
+                        id
+                    };
+                    event_programs.push(class);
+                }
+            }
+        }
         let mut combined = Combined {
             master: &self.master,
             player: &player,
@@ -1749,6 +1884,12 @@ impl Engine {
             min_combo: master::int(&goal["gekiso"]["minComboBonus"]).max(1),
             event,
             prune_chart_replay,
+            ordinary_event,
+            event_snap_dominance,
+            event_other_snap,
+            event_programs,
+            event_bonus_floor: None,
+            ordinary_cutoff: None,
             song_evaluations: 0,
             skipped_song_evaluations: 0,
             replay_order: (0..songs.len()).collect(),
@@ -1804,7 +1945,7 @@ impl Engine {
             floor: f64::NEG_INFINITY,
             floor_exclusive: false,
             streaming: true,
-            disable_snap_dominance: event,
+            disable_snap_dominance: event && !event_snap_dominance,
             member_power_percent: None,
             snap_power_percent: None,
             on_candidate: Some(&mut publish),

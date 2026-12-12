@@ -703,6 +703,7 @@ pub(crate) fn top_character_bonus(members: &[Member], values: &[f64]) -> f64 {
 }
 pub struct EventObjective {
     pub(crate) certify_rank: bool,
+    rank_other_reward: bool,
     pub core: Option<LiveCore>,
     pub chart: Option<Chart>,
     pub route: Route,
@@ -744,6 +745,14 @@ pub struct EventObjective {
     mean_frontiers: Vec<Vec<(f64, f64)>>,
 }
 impl EventObjective {
+    pub(crate) fn track_shared_rank(&mut self) {
+        self.rank_other_reward = true;
+        if let Some(core) = &mut self.core { core.track_reward_orders(); }
+    }
+    fn additive_orders(&self) -> bool {
+        self.core.as_ref().is_some_and(|core| !core.unbounded
+            && (core.input.judgements.is_none() || core.supports_play_domains()))
+    }
     pub(crate) fn score_upper(&self, totals: Totals) -> f64 {
         self.core.as_ref().map_or(f64::INFINITY, |core| {
             core.score_high(totals).min(self.score_cap)
@@ -804,6 +813,7 @@ impl EventObjective {
         );
         Self {
             certify_rank: false,
+            rank_other_reward: false,
             core: chart
                 .filter(|_| played)
                 .map(|c| LiveCore::new(master, c, members, snaps, play)),
@@ -981,7 +991,7 @@ impl EventObjective {
         from: usize,
         power: f64,
     ) -> Option<f64> {
-        if self.core.as_ref()?.unbounded || self.core.as_ref()?.input.judgements.is_some() {
+        if !self.additive_orders() {
             return None;
         }
         let ids = std::array::from_fn(|slot| {
@@ -1002,7 +1012,7 @@ impl EventObjective {
         from: usize,
         power: f64,
     ) -> Option<f64> {
-        if self.core.as_ref()?.unbounded || self.core.as_ref()?.input.judgements.is_some() {
+        if !self.additive_orders() {
             return None;
         }
         let ids = std::array::from_fn(|slot| {
@@ -1097,7 +1107,7 @@ impl EventObjective {
         power: f64,
     ) -> Option<f64> {
         let core = self.core.as_ref()?;
-        if core.unbounded || core.input.judgements.is_some() || self.score_cap != f64::INFINITY
+        if !self.additive_orders() || self.score_cap != f64::INFINITY
             || !(0.0..=i32::MAX as f64).contains(&power)
         {
             return None;
@@ -1132,7 +1142,7 @@ impl EventObjective {
         from: usize,
         power: f64,
     ) -> Option<[f64; 120]> {
-        if self.core.as_ref()?.unbounded || self.core.as_ref()?.input.judgements.is_some() {
+        if !self.additive_orders() {
             return None;
         }
         let ids = std::array::from_fn(|slot| {
@@ -1155,7 +1165,7 @@ impl EventObjective {
         t: Totals,
         other: f64,
     ) -> Option<(f64, f64)> {
-        if self.core.as_ref()?.unbounded || self.core.as_ref()?.input.judgements.is_some() {
+        if !self.additive_orders() {
             return None;
         }
         let ids = std::array::from_fn(|slot| {
@@ -1187,9 +1197,7 @@ impl EventObjective {
         other: f64,
     ) -> Option<(f64, f64, f64)> {
         let core = self.core.as_ref()?;
-        if core.unbounded || core.input.judgements.is_some() {
-            return None;
-        }
+        if !self.additive_orders() { return None; }
         let (base, converted) = (core.high.total, core.input.converted_count as f64);
         let lambda = ((base + t.skill) / t.power).sqrt();
         if !lambda.is_finite() || lambda <= 0.0 {
@@ -1290,13 +1298,7 @@ impl EventObjective {
         profile
     }
     fn prepare_profile_members(&mut self, characters: &[Vec<usize>]) {
-        if self
-            .core
-            .as_ref()
-            .is_none_or(|core| core.input.judgements.is_some())
-        {
-            return;
-        }
+        if !self.additive_orders() { return; }
         let mut suffix = [0.0_f64; 5];
         self.suffix_profiles = vec![0; characters.len() + 1];
         self.suffix_profiles[characters.len()] = self.intern_profile(suffix);
@@ -1317,7 +1319,7 @@ impl EventObjective {
         from: usize,
         other: f64,
     ) -> Option<(f64, f64)> {
-        if self.core.as_ref()?.unbounded || self.core.as_ref()?.input.judgements.is_some() {
+        if !self.additive_orders() {
             return None;
         }
         let ids = std::array::from_fn(|slot| {
@@ -1586,7 +1588,7 @@ impl Objective for EventObjective {
     fn needs_power_cap(&self) -> bool {
         self.core
             .as_ref()
-            .is_some_and(|c| c.input.judgements.is_none())
+            .is_some_and(|c| c.input.judgements.is_none() || c.supports_play_domains())
     }
     fn prepare_dominance(&mut self, power_cap: f64) {
         if let Some(core) = &mut self.core {
@@ -1627,6 +1629,11 @@ impl Objective for EventObjective {
     fn snap_bonus(&self, snap: usize) -> f64 {
         self.snap_bonus[snap]
     }
+    fn snap_program_class(&mut self, member: usize, snap: i32) -> Option<(u32, u8)> {
+        let core = self.core.as_ref()?;
+        if !self.rank_other_reward || !core.supports_play_domains() || self.nonmonotone() { return None; }
+        Some((core.shape(member, snap).try_into().ok()?, 0))
+    }
     fn snap_dominance(&mut self, member: usize, snap: i32) -> Vec<f64> {
         let mut values = if self.tie != 0.0 {
             vec![self.other_snap(snap)]
@@ -1640,6 +1647,7 @@ impl Objective for EventObjective {
         values
     }
     fn prepare_power(&mut self, snapshots: Arc<Vec<f64>>, width: usize) {
+        if let Some(core) = &mut self.core { core.prepare_power_table(Arc::clone(&snapshots), width); }
         if *self.snap_power != *snapshots {
             self.member_profiles.fill(u32::MAX);
         }
@@ -1648,6 +1656,7 @@ impl Objective for EventObjective {
     }
     fn prepare_assignment_power(&mut self, power: f64) {
         self.base_power = power;
+        if let Some(core) = &mut self.core { core.set_assignment_power(power); }
     }
     fn prepare_members(&mut self, characters: &[Vec<usize>]) {
         self.prepare_profile_members(characters);
@@ -1710,6 +1719,62 @@ impl Objective for EventObjective {
         let rank = self.rank_bound(self.core.as_ref().unwrap().score_high(totals));
         self.value(totals.bonus, rank) + self.tie * self.other(other, rank)
     }
+    fn ranked_assignment_upper(
+        &mut self, members: &[usize], totals: Totals, assigned: &[i32], from: usize,
+    ) -> Option<[f64; 3]> {
+        if !self.rank_other_reward { return None; }
+        let core = self.core.as_ref()?;
+        let score = core.played_score_upper(totals.power, assigned, from, true)
+            .map_or_else(|| self.score_upper(totals), |played| self.score_upper(totals).min(played));
+        let rank = self.rank_bound(score);
+        let mean = core.played_score_upper(totals.power, assigned, from, false);
+        let bonus = self.assignment_other_bonus(members, assigned, from);
+        let secondary = if self.nonmonotone() {
+            (2..=rank).map(|grade| self.other_upper(bonus, grade)).fold(0.0, f64::max)
+        } else {
+            self.other_upper(bonus, rank)
+        };
+        let mut upper = [self.reward_bound(totals.bonus, rank), secondary, score];
+        if from == 5 && !self.nonmonotone() {
+            if let Some((orders, scale)) = core.reward_order_curve(members, assigned, totals.power) {
+                // Integer rewards accumulate exactly across the 120 orders.
+                // Fractional item expectations retain the outward-rounded bound.
+                let mut start = 0;
+                let mut sums = [0.0_f64; 2];
+                let mut previous = 2;
+                for threshold in &self.chart.as_ref()?.ranks {
+                    let end = orders.partition_point(|value| (value * scale).next_up() < threshold.required as f64);
+                    if end < start { return Some(upper); }
+                    let count = (end - start) as f64;
+                    sums[0] += count * self.value_upper(totals.bonus, previous);
+                    sums[1] += count * self.other_upper(bonus, previous);
+                    previous = previous.max(threshold.rank);
+                    start = end;
+                }
+                let count = (orders.len() - start) as f64;
+                sums[0] += count * self.value_upper(totals.bonus, previous);
+                sums[1] += count * self.other_upper(bonus, previous);
+                let integer = !self.route.fractional_items() && self.exchange.is_none() && self.cp_weight == 0.0;
+                for axis in 0..2 {
+                    let mean = sums[axis] / orders.len() as f64;
+                    let rank_bound = if integer && sums[axis] < (1u64 << 53) as f64 { mean }
+                        else { (mean * (1.0 + 256.0 * f64::EPSILON)).next_up() };
+                    upper[axis] = upper[axis].min(rank_bound);
+                }
+            }
+        }
+        if let Some(mean) = mean {
+            upper[0] = upper[0].min(self.mean_bound(totals.bonus, bonus, mean));
+            upper[1] = upper[1].min(self.other_mean_bound(bonus, mean));
+            upper[2] = upper[2].min(mean);
+        }
+        Some(upper)
+    }
+    fn ranking_score_upper(
+        &mut self, members: &[usize], totals: Totals, assigned: &[i32], from: usize,
+    ) -> Option<f64> {
+        self.mean_assignment_score_upper(members, assigned, from, totals.power)
+    }
     fn joint_targets(&mut self, limit: f64) -> Option<Vec<JointTarget>> {
         if self.nonmonotone() {
             return None;
@@ -1751,8 +1816,23 @@ impl Objective for EventObjective {
                 .fold(f64::INFINITY, f64::min)
         })
     }
+    fn assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        self.core.as_mut()?.play_domains(members, options, false)
+    }
+    fn refine_assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        self.core.as_mut()?.play_domains(members, options, true)
+    }
+    fn partial_assignment_domains(&self) -> bool {
+        self.core.as_ref().is_none_or(|core| !core.supports_play_domains())
+    }
+    fn partial_refined_assignment_domains(&self) -> bool { true }
+    fn prepare_assignment_domain(&mut self, members: &[usize], options: &[Vec<i32>], complete: bool) {
+        self.prepare_assignment(members, options);
+        if let Some(core) = &mut self.core { core.prepare_play_domain(members, options, complete); }
+    }
     fn prepare_assignment(&mut self, _members: &[usize], options: &[Vec<i32>]) {
-        if self.core.is_some() {
+        if let Some(core) = &mut self.core { core.prepare_play_roster(_members, options); }
+        if self.additive_orders() {
             for (slot, choices) in options.iter().enumerate() {
                 let member = _members[slot];
                 if self.member_profiles[member] == u32::MAX
@@ -1811,9 +1891,7 @@ impl Objective for EventObjective {
                 self.assignment_profiles[slot] = self.member_profiles[member];
             }
         }
-        if self.tie == 0.0 || self.core.is_none() {
-            return;
-        }
+        if self.tie == 0.0 && !self.rank_other_reward || self.core.is_none() { return; }
         self.suffix = [0.0; 6];
         for slot in (0..5).rev() {
             self.suffix[slot] = self.suffix[slot + 1]
@@ -1865,6 +1943,9 @@ impl Objective for EventObjective {
         } else {
             self.assignment_other_bonus(members, assigned, from)
         };
+        if let Some(mean) = self.core.as_ref()?.played_score_upper(t.power, assigned, from, false) {
+            return Some(self.mean_bound(t.bonus, other, mean));
+        }
         let upper = self.projection(members, assigned, from, t, other)?.0;
         if upper <= limit {
             return Some(upper);
@@ -1912,19 +1993,38 @@ impl Objective for EventObjective {
             .fold(f64::INFINITY, f64::min);
         (low, self.mean_bound(t.bonus, other, score))
     }
-    fn event_primary_upper(&mut self, team: &Team, power: i32) -> Result<Option<f64>, String> {
+    fn event_settlement_rank(&mut self, team: &Team, power: i32) -> Result<Option<[f64; 3]>, String> {
         if self.tie != 0.0 || self.certify_rank { return Ok(None); }
         let Some(scores) = self.replay_reward_scores(team, power)? else { return Ok(None); };
         let bonus = self.team_bonus(team);
-        let rank = self.rank(scores.min);
-        if rank == self.rank(scores.max) {
-            return Ok(Some(self.value(bonus, rank).next_up()));
+        let other = self.other_bonus(team);
+        let payout = |rank| [self.value(bonus, rank), self.other(other, rank)];
+        let min = self.rank(scores.min);
+        if min == self.rank(scores.max) {
+            let [primary, secondary] = payout(min);
+            return Ok(Some([primary, secondary, scores.mean]));
         }
-        // Use the same order accumulator as exact settlement without
-        // serializing score and payout details for a rejected formation.
-        let upper = scores.scores.iter().map(|&score| self.value(bonus, self.rank(score)))
-            .fold(0.0_f64, |sum, value| (sum + value).next_up());
-        Ok(Some((upper / scores.scores.len() as f64).next_up()))
+        // Keep the same addition order and clamping as exact settlement.
+        let mut payouts = [None; 8];
+        let mut sums = [0.0; 2];
+        let mut low = [f64::INFINITY; 2];
+        let mut high = [f64::NEG_INFINITY; 2];
+        for &score in &scores.scores {
+            let rank = self.rank(score);
+            let row = payouts.get_mut(rank as usize).map_or_else(|| payout(rank), |entry| {
+                *entry.get_or_insert_with(|| payout(rank))
+            });
+            for index in 0..2 {
+                sums[index] += row[index];
+                low[index] = low[index].min(row[index]);
+                high[index] = high[index].max(row[index]);
+            }
+        }
+        let mean = |index: usize| (sums[index] / scores.scores.len() as f64).clamp(low[index], high[index]);
+        Ok(Some([mean(0), mean(1), scores.mean]))
+    }
+    fn event_primary_upper(&mut self, team: &Team, power: i32) -> Result<Option<f64>, String> {
+        Ok(self.event_settlement_rank(team, power)?.map(|rank| rank[0]))
     }
 
     fn exact(&mut self, team: &Team, power: f64, _slots: &[f64]) -> Result<Exact, String> {

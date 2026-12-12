@@ -617,15 +617,12 @@ impl Engine {
             }
             let super::arena::Prepared { charts, music, compiled, .. } = prepared;
             let reference_team = json!({"members":reference["members"],"snaps":reference["snaps"],"leader":reference["members"][0]});
-            let mut targets = cache.targets.clone();
-            let mut references = cache.references.clone();
-            let mut reference_parts = cache.parts.clone();
+            // Append each completed chart directly to the resumable reference.
             let request = &scoped_input["request"];
 
             let minimum_window =
                 crate::just_window::Policy::read(&input["request"]["goal"])?;
-            let mut window_traces = cache.traces.clone();
-            for (index, chart) in charts.iter().enumerate().skip(references.len()) {
+            for (index, chart) in charts.iter().enumerate().skip(cache.parts.len()) {
                 if now() >= deadline || generation != crate::cancellation_generation() {
                     return Ok(pending_reference(baseline, now() - started));
                 }
@@ -700,24 +697,20 @@ impl Engine {
                         live::summarize(power, scores),
                     )
                 };
-                reference_parts.push(json!({"power":resolved.power.total,"slotPowers":resolved.power.slots,
+                cache.parts.push(json!({"power":resolved.power.total,"slotPowers":resolved.power.slots,
                     "detail":{"scores":scores,"sectionPerformance":summary,"justWindow":summary.window}}));
-                references.push(summary);
-                targets.push(opponents);
-                window_traces.push(trace);
-                cache.references = references.clone();
-                cache.targets = targets.clone();
-                cache.parts = reference_parts.clone();
-                cache.traces = window_traces.clone();
+                cache.references.push(summary);
+                cache.targets.push(opponents);
+                cache.traces.push(trace);
             }
             let new_plan = cache.plan.is_none();
             let mut plan = cache.plan.take().unwrap_or_else(|| Plan {
                 reuse: RefCell::new(None),
                 incumbents: RefCell::new(Vec::new()),
                 full_master: scoped.master.clone(),
-                reference_base_mean: references.iter().map(|row| row.base_mean).sum::<f64>() / references.len() as f64,
-                references,
-                opponents: targets,
+                reference_base_mean: cache.references.iter().map(|row| row.base_mean).sum::<f64>() / cache.references.len() as f64,
+                references: cache.references.clone(),
+                opponents: cache.targets.clone(),
                 seeds,
                 max_base_loss: loss,
                 base_bounds: !versus || !charts.iter().any(|chart| {
@@ -725,7 +718,7 @@ impl Engine {
                 }),
                 reference_hit: None,
                 minimum_window,
-                window_traces,
+                window_traces: cache.traces.clone(),
                 score_ceiling: (!versus
                     && charts.iter().all(|chart| !chart.luck)
                     && baseline["stopReason"] == "complete")
@@ -738,8 +731,8 @@ impl Engine {
                 &cards.members,
                 &cards.snaps,
             );
-            let scored = plan.rank(&plan.references, &reference_parts);
             if plan.reference_hit.is_none() {
+                let scored = plan.rank(&plan.references, &cache.parts);
                 plan.reference_hit = scored.key.is_finite().then(|| search::Hit {
                     team: initial[0].clone(),
                     power: master::number(&reference["power"], 0.0),

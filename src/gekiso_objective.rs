@@ -11412,6 +11412,23 @@ fn opening_conversion(master: &Master, chart: &Chart, members: &[Member], snaps:
     Some(OpeningConversion { grade, notes })
 }
 
+fn conversion_masks(master: &Master) -> HashMap<i32, u8> {
+    let mut masks = HashMap::default();
+    // Conversion reuses target judgements by raw effect ID. Different skill
+    // tables can share an ID, so their union bounds any activation order.
+    for row in master.live_skills.values().chain(master.support_skills.values()).flatten()
+        .chain(master.gekiso_skills.values().flat_map(|skill| &skill.effects))
+        .chain(master.gekiso_support_skills.values().flat_map(|skill| &skill.effects))
+        .filter(|row| matches!(row.kind, 12006 | 13005))
+    {
+        let mask = masks.entry(row.id).or_insert(0);
+        for grade in row.targets.iter().filter_map(|id| master.targets.get(id)).map(|target| target.judgement) {
+            if (0..=6).contains(&grade) { *mask |= 1 << grade; }
+        }
+    }
+    masks
+}
+
 fn replay_combo_budget(
     master: &Master,
     chart: &Chart,
@@ -11446,9 +11463,10 @@ fn replay_combo_budget(
                 })
             })
     };
+    let targets = conversion_masks(master);
     let keeps_combo = |row: &SkillEffect| {
         (row.kind == 13005 || row.kind == 12006 && (3..=6).contains(&row.value))
-            && row.targets.iter().any(|id| matches!(master.targets[id].judgement, 1 | 2))
+            && targets.get(&row.id).is_some_and(|mask| mask & 0b110 != 0)
     };
     let quota = |row: &SkillEffect, actor: &Performer, live: bool| -> usize {
         if !keeps_combo(row) || !possible(row.condition_group, actor)
@@ -11941,6 +11959,7 @@ fn replay_limits(master: &Master, chart: &Chart, members: &[Member], snaps: &[Sn
         .saturating_add(40);
     let health_known = chart.accuracy.miss_every > 0
         && chart.setup.fevers.iter().all(|&(start, end)| end.saturating_sub(start) > padding.saturating_mul(2));
+    let targets = conversion_masks(master);
     let mut visit = |row: &SkillEffect, limit: usize, ordinary: bool, member: Option<usize>, healing: Option<&mut i64>| -> (i64, i32) {
         let start = onset(row, ordinary);
         if matches!(row.kind, 3001 | 3003 | 3004) {
@@ -11978,18 +11997,14 @@ fn replay_limits(master: &Master, chart: &Chart, members: &[Member], snaps: &[Sn
             _ => return (0, i32::MAX),
         };
         let mut saved = 0.0_f64;
-        let mut counted = [false; 7];
-        for target in row.targets.iter().filter_map(|id| master.targets.get(id)) {
-            if let Ok(from) = usize::try_from(target.judgement) {
-                if from < grades.len() {
-                    grades[from] = grades[from].max(chart.judge_frac[to]);
-                    if !counted[from] && chart.judge_frac[to] > chart.judge_frac[from] {
-                        promotions[from] = promotions[from].saturating_add(limit);
-                        counted[from] = true;
-                    }
-                    saved = saved.max(master.live.damage[from] - master.live.damage[to]);
-                }
+        let mask = targets.get(&row.id).copied().unwrap_or(0);
+        for from in 0..grades.len() {
+            if mask & (1 << from) == 0 { continue; }
+            grades[from] = grades[from].max(chart.judge_frac[to]);
+            if chart.judge_frac[to] > chart.judge_frac[from] {
+                promotions[from] = promotions[from].saturating_add(limit);
             }
+            saved = saved.max(master.live.damage[from] - master.live.damage[to]);
         }
         if saved <= 0.0 { return (0, i32::MAX); }
         let saved = saved.ceil() as i64;
@@ -12330,6 +12345,7 @@ struct ReplayObjective<'a> {
     bonuses: Vec<i32>,
     bound: Option<crate::rewards::DeterministicBound>,
     break_bound: Option<crate::rewards::DeterministicBound>,
+    break_domain: Option<replay_health::BreakDomain>,
     coefficient: f64,
     shapes: HashMap<ReplayShape, u32>,
     conversion_rows: HashSet<i32>,
@@ -12368,7 +12384,7 @@ struct ReplayObjective<'a> {
 impl ReplayObjective<'_> {
     fn order_ceilings(&mut self, team: &Team, power: f64) -> Option<([f64; 120], [f64; 120])> {
         let proof = self.assignment_health(&team.members, &team.snaps, 5);
-        let bound = if proof.is_some_and(|proof| proof.keeps_breaks) {
+        let bound = if self.preserved_breaks(proof, &team.members, &team.snaps, 5) {
             self.break_bound.as_ref().or(self.bound.as_ref())
         } else {
             self.bound.as_ref()
@@ -12728,6 +12744,11 @@ impl ReplayObjective<'_> {
         }).collect()
     }
 
+    fn preserved_breaks(&self, proof: Option<replay_health::Proof>, members: &[usize], snaps: &[i32], fixed: usize) -> bool {
+        proof.is_some_and(|proof| proof.keeps_breaks)
+            || self.break_domain.as_ref().is_some_and(|domain| domain.preserves(members, snaps, fixed))
+    }
+
     fn assignment_health(&mut self, members: &[usize], snaps: &[i32], fixed: usize) -> Option<replay_health::Proof> {
         if members != self.health_roster { return None; }
         if fixed == 0 { return self.health_proof; }
@@ -12988,7 +13009,7 @@ impl Objective for ReplayObjective<'_> {
         if let Some(projected) = self.projected_upper(&team.members, &team.snaps, 5, totals.power) {
             upper = upper.min(projected);
         }
-        if life.is_some_and(|proof| proof.keeps_breaks) {
+        if self.preserved_breaks(life, &team.members, &team.snaps, 5) {
             if let Some(bound) = &mut self.break_bound {
                 upper = upper.min(bound.score_ceiling(&team.members, &team.snaps, 5, totals.power, self.criterion));
             }
@@ -13115,6 +13136,7 @@ impl Objective for ReplayObjective<'_> {
         if let Some(b) = &mut self.bound {
             b.prepare_score_assignment(members, options);
         }
+        if let Some(domain) = &mut self.break_domain { domain.prepare(members, options); }
         if let Some(b) = &mut self.break_bound {
             b.prepare_score_assignment(members, options);
         }
@@ -13171,7 +13193,7 @@ impl Objective for ReplayObjective<'_> {
         let mut upper = if let Some(bound) = &mut self.bound {
             bound.score_ceiling(members, assigned, from, t.power, self.criterion)
         } else { self.unpenalized_bound(t) };
-        if proof.is_some_and(|proof| proof.keeps_breaks) {
+        if self.preserved_breaks(proof, members, assigned, from) {
             if let Some(bound) = &mut self.break_bound {
                 upper = upper.min(bound.score_ceiling(members, assigned, from, t.power, self.criterion));
             }
@@ -13793,6 +13815,8 @@ fn search_levels(
         let score_prefix = replay_health::ScorePrefix::new(env.master.live.life_onus, unpenalized)
             .filter(|_| coefficient.is_finite())
             .map(Arc::new);
+        let break_domain = limits.health.as_ref().filter(|_| breaks_are_damaging)
+            .map(replay_health::BreakDomain::new);
         let health = limits.health.zip(score_prefix.as_ref())
             .and_then(|(rules, score)| replay_health::HealthBound::new(
                 env.master, chart, rules, Arc::clone(score), criterion == Criterion::Mean,
@@ -13838,9 +13862,9 @@ fn search_levels(
             bonuses,
             coefficient,
             bound,
+            break_domain: break_domain.filter(|_| break_bound.is_some()),
             break_bound,
-            conversion_rows: env.master.live_skills.values().flatten().chain(env.master.gekiso_skills.values().flat_map(|skill|&skill.effects))
-                .chain(env.master.gekiso_support_skills.values().flat_map(|skill|&skill.effects)).filter(|row|matches!(row.kind,12006|13005)).map(|row|row.id).collect(),
+            conversion_rows: conversion_masks(env.master).into_keys().collect(),
             shapes: HashMap::default(),
             shape_ids: vec![u32::MAX; env.members.len() * (env.snaps.len() + 1)],
             program_ids: std::array::from_fn(|_| Vec::new()),

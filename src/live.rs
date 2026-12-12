@@ -484,18 +484,14 @@ pub(crate) fn effect_end(input: &Input, slot: &Slot, effect: &Effect, start: i32
     }
     let after_execute = input.frame_time(input.frame_time(start).saturating_add(1));
     let deadline = input.frame_time(end.saturating_add(1));
-    let mut first = input.times.partition_point(|&time| input.frame_time(time) <= after_execute);
-    while first < input.times.len() {
-        let frame = input.frame_time(input.times[first]);
-        if frame > deadline { break; }
-        let after = input.times.partition_point(|&time| input.frame_time(time) <= frame);
-        if (first..after).any(|index| {
-            effect.release_judgements.contains(&judgements.map_or(5, |grades| grades[index]))
-        }) {
-            // The judgement is delivered at the frame boundary. Scheduled expiry may be earlier.
-            return end.min(frame);
-        }
-        first = after;
+    let first = input.times.partition_point(|&time| input.frame_time(time) <= after_execute);
+    let after = input.times.partition_point(|&time| input.frame_time(time) <= deadline);
+    if first < after {
+        let released = judgements.map_or(Some(first), |grades| {
+            grades[first..after].iter().position(|grade| effect.release_judgements.contains(grade))
+                .map(|offset| first + offset)
+        });
+        if let Some(index) = released { return end.min(input.frame_time(input.times[index])); }
     }
     end
 }
@@ -1873,6 +1869,7 @@ struct PlayScorer<'a> {
     life_cache: HashMap<([i32; 5], usize), (Lives, usize)>,
     ranges: PlayedRangeCache,
     cumulative_cache: rustc_hash::FxHashMap<(usize, usize, usize), Vec<Command>>,
+    releases: rustc_hash::FxHashMap<(usize, usize, usize, usize), i32>,
     cache_ranges: bool,
     curve_enabled: bool,
     curve_safe: bool,
@@ -1997,6 +1994,7 @@ impl<'a> PlayScorer<'a> {
             life_cache: HashMap::new(),
             ranges: rustc_hash::FxHashMap::default(),
             cumulative_cache: rustc_hash::FxHashMap::default(),
+            releases: Default::default(),
             cache_ranges,
             curve_enabled: false,
             curve_safe,
@@ -2122,18 +2120,20 @@ impl<'a> PlayScorer<'a> {
                 }
                 factors.expire(start as i64);
                 if let Some(slot) = input.slots.get(order[event]) {
-                    for effect in &slot.effects {
+                    for (index, effect) in slot.effects.iter().enumerate() {
                         if effect.gate.blocks(lives.gate[&event]) {
                             continue;
                         }
-                        let end = effect_end(input, slot, effect, start, Some(converted));
-                        let diff = f(effect.delta as f64 / 100000.0);
-                        let channels = if effect.kind == 2000 {
-                            vec![0]
+                        let end = if effect.release_judgements.is_empty() {
+                            start + window_ms(effect.seconds, slot.extension_ms)
                         } else {
-                            effect.judgements.clone()
+                            *self.releases.entry((trajectory, event, order[event], index)).or_insert_with(|| {
+                                effect_end(input, slot, effect, start, Some(converted))
+                            })
                         };
-                        for which in channels {
+                        let diff = f(effect.delta as f64 / 100000.0);
+                        let channels = if effect.kind == 2000 { &[0][..] } else { &effect.judgements };
+                        for &which in channels {
                             if which == 0 {
                                 factors.general = f(factors.general + diff);
                             } else {
@@ -2243,11 +2243,15 @@ impl<'a> PlayScorer<'a> {
         score
     }
 }
+pub(crate) struct PowerCurve {
+    pub summary: [f64; 3],
+    pub orders: Vec<f64>,
+}
 fn play(
     input: &Input,
     judgements: &[usize],
     collect_curve: bool,
-) -> Result<(Scores, Option<[f64; 3]>), String> {
+) -> Result<(Scores, Option<PowerCurve>), String> {
     let generation = crate::cancellation_generation();
     let mut scorer = PlayScorer::new(input, judgements);
     scorer.curve_enabled = collect_curve
@@ -2285,7 +2289,7 @@ fn play(
         .copied()
         .collect::<Option<Vec<_>>>()
         .map(|values| {
-            [
+            let summary = [
                 (values
                     .iter()
                     .fold(0.0_f64, |sum, value| (sum + value).next_up())
@@ -2293,7 +2297,8 @@ fn play(
                     .next_up(),
                 values.iter().copied().fold(f64::INFINITY, f64::min),
                 values.iter().copied().fold(0.0, f64::max),
-            ]
+            ];
+            PowerCurve { summary, orders: values }
         });
     Ok((summarize(input.power, scores), curve))
 }
@@ -2335,7 +2340,7 @@ pub(crate) fn trial_scores(
 pub fn score(input: &Input) -> Result<Scores, String> {
     score_internal(input, false).map(|value| value.0)
 }
-pub(crate) fn score_with_curve(input: &Input) -> Result<(Scores, Option<[f64; 3]>), String> {
+pub(crate) fn score_with_curve(input: &Input) -> Result<(Scores, Option<PowerCurve>), String> {
     score_internal(input, true)
 }
 fn validate(input: &Input) -> Result<(), String> {
@@ -2368,7 +2373,7 @@ fn validate(input: &Input) -> Result<(), String> {
     }
     Ok(())
 }
-fn score_internal(input:&Input,collect_curve:bool)->Result<(Scores,Option<[f64;3]>),String> {
+fn score_internal(input:&Input,collect_curve:bool)->Result<(Scores,Option<PowerCurve>),String> {
     validate(input)?;
     let input = &*input.with_conversion_grades();
     let n = input.times.len();

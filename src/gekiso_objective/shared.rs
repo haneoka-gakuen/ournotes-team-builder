@@ -50,6 +50,7 @@ struct ReplayProgress {
 struct SongObjective<'k, 'a> {
     adapter: Adapter<'k, 'a>,
     replay_bound: Option<crate::rewards::DeterministicBound>,
+    break_bound: Option<(replay_health::BreakDomain, crate::rewards::DeterministicBound)>,
     music: &'a Music,
     bases: Arc<Vec<power::SlotBase>>,
     snap_power: Arc<Vec<f64>>,
@@ -509,6 +510,7 @@ impl<'k, 'a> Combined<'k, 'a> {
                     let cap = caps.into_iter().take(5).fold(0.0_f64, |sum, value| (sum + value).next_up());
                     (next, cap)
                 });
+                let mut break_bound = None;
                 let replay_bound = if adapter.deterministic.is_none() && !crate::clock::preparation_expired()
                     && !adapter.kernel.chart.luck
                     && (adapter.kernel.chart.accuracy.great > 0.0 || adapter.kernel.chart.accuracy.miss_every > 0)
@@ -516,10 +518,23 @@ impl<'k, 'a> Combined<'k, 'a> {
                     let kernel = &adapter.kernel;
                     let inputs = replay_ceiling_inputs(master, kernel.chart, members, snaps);
                     let streak_cap = inputs.streaks.as_ref().map(|streaks| streaks.envelope(streaks.by_limit.len() - 1));
-                    replay_bound(
+                    let full = replay_bound(
                         master, &inputs.relaxed, kernel.chart, members, snaps, &inputs.combo,
                         inputs.limits.dead_after, inputs.opening_grades.as_deref(), &mut None, None, streak_cap,
-                    ).ok().flatten()
+                    ).ok().flatten();
+                    if let Some(rules) = inputs.limits.health.as_ref().filter(|_| full.is_some()
+                        && replay_breaks_are_damaging(master, kernel.chart)
+                        && (inputs.combo_budget > 0 || inputs.limits.grades[1] > 0.0 || inputs.limits.grades[2] > 0.0))
+                    {
+                        let combo = replay_combo_ceiling(master, kernel.chart, 0, None);
+                        if let Ok(Some(mut bound)) = replay_bound(master, &inputs.relaxed, kernel.chart, members, snaps,
+                            &combo, inputs.limits.dead_after, Some(&kernel.chart.judgements), &mut None, None, streak_cap)
+                        {
+                            bound.snapshot_power(Arc::clone(&snap_power));
+                            break_bound = Some((replay_health::BreakDomain::new(rules), bound));
+                        }
+                    }
+                    full
                 } else { None };
                 let mut replay_bound = replay_bound;
                 if let Some(bound) = &mut replay_bound { bound.snapshot_power(Arc::clone(&snap_power)); }
@@ -541,6 +556,7 @@ impl<'k, 'a> Combined<'k, 'a> {
                 SongObjective {
                     adapter,
                     replay_bound,
+                    break_bound,
                     music,
                     bases,
                     snap_power,
@@ -874,32 +890,20 @@ impl<'k, 'a> Combined<'k, 'a> {
         };
         order.sort_by(|&a, &b| expected_reduction(b).total_cmp(&expected_reduction(a)));
         let count = bounds.len();
-        let leaves = count.next_power_of_two();
-        let remainder = std::cell::RefCell::new(cutoff.filter(|_| bounds.iter().all(|&value| value >= 0.0)).map(|_| {
-            let mut sums = vec![0.0; leaves * 2];
-            sums[leaves..leaves + count].copy_from_slice(&bounds);
-            for node in (1..leaves).rev() {
-                sums[node] = (sums[node * 2] + sums[node * 2 + 1]).next_up();
-            }
-            sums
-        }));
+        // Keep each exact score or conservative ceiling at its original chart index.
+        // The proof and the final objective then perform the same binary64 additions.
+        let remaining = std::cell::RefCell::new(bounds.clone());
         let bounded_settlement = self.section_reference && cutoff.is_some() && count >= 8
             && self.songs.iter().all(|song| {
                 let kernel = &song.adapter.kernel;
                 !kernel.chart.luck && kernel.seeds.is_empty()
             });
         let chart_cutoff = |index: usize| -> Option<(search::Cutoff, f64)> {
-            let sums = remainder.borrow();
-            let sums = sums.as_ref()?;
-            let mut others = 0.0_f64;
-            let mut node = leaves + index;
-            while node > 1 {
-                others = (others + sums[node ^ 1]).next_up();
-                node /= 2;
-            }
-            // Allow for upward rounding in the remaining tree and the final
-            // mean. A chart that can fall below this local target cannot win
-            // even when every other chart reaches its current ceiling.
+            let remaining = remaining.borrow();
+            if remaining.iter().any(|&value| !(value >= 0.0)) { return None; }
+            let others = remaining.iter().enumerate()
+                .filter(|&(at, _)| at != index)
+                .fold(0.0_f64, |sum, (_, value)| (sum + value).next_up());
             let allowance = ((cutoff?.key * count as f64).next_down()
                 / (1.0 + 4.0 * count as f64 * f64::EPSILON)).next_down();
             let key = (allowance - others).next_down();
@@ -988,18 +992,10 @@ impl<'k, 'a> Combined<'k, 'a> {
                 let gap = (1.0 - value / bound).clamp(0.0, 1.0);
                 gaps[index] = Some(gaps[index].map_or(gap, |old| 0.75 * old + 0.25 * gap));
             }
-            let mut remainder = remainder.borrow_mut();
-            if value < 0.0 { *remainder = None; }
-            if let Some((cutoff, sums)) = cutoff.zip(remainder.as_mut()) {
-                let mut node = leaves + index;
-                sums[node] = value;
-                while node > 1 {
-                    node /= 2;
-                    sums[node] = (sums[node * 2] + sums[node * 2 + 1]).next_up();
-                }
-                // Cover the rounding of the final sum in original song order.
-                let sum = (sums[1] * (1.0 + count as f64 * f64::EPSILON)).next_up();
-                let upper = (sum / count as f64).next_up();
+            if let Some(cutoff) = cutoff {
+                let mut remaining = remaining.borrow_mut();
+                remaining[index] = value;
+                let upper = remaining.iter().sum::<f64>() / count as f64;
                 if upper < cutoff.key || cutoff.prune_equal && upper == cutoff.key {
                     return Some(upper);
                 }
@@ -1560,6 +1556,10 @@ impl<'k, 'a> Combined<'k, 'a> {
                         song.adapter.cheap_assignment_bound(members, t, assigned, from),
                     );
                     if let Some(bound) = &mut song.replay_bound {
+                        let bound = match &mut song.break_bound {
+                            Some((domain, intact)) if domain.preserves(members, assigned, from) => intact,
+                            _ => bound,
+                        };
                         upper = upper.min(bound.score_ceiling(members, assigned, from, t.power, Criterion::Mean));
                     }
                     upper
@@ -2194,6 +2194,10 @@ impl Objective for Combined<'_, '_> {
             song.adapter.prepare_assignment_power(song.base);
             song.adapter.prepare_assignment(members, options);
             if let Some(bound) = &mut song.replay_bound {
+                bound.prepare_fixed_score_assignment(members, options);
+            }
+            if let Some((domain, bound)) = &mut song.break_bound {
+                domain.prepare(members, options);
                 bound.prepare_fixed_score_assignment(members, options);
             }
         }
@@ -2941,7 +2945,23 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                 hit.detail["sectionTie"][0].as_f64().unwrap_or(0.0),
                 hit.detail["sectionTie"][1].as_f64().unwrap_or(0.0),
             ]);
-            let mut target = sections::Wrapper::new(&mut objective, &env, section_charts.as_ref().unwrap(), music, plan, floor_rank);
+            // Each fixed rank award belongs to a disjoint time range. Earlier
+            // awards cancel in the next end-minus-start score. Thus the total
+            // is bounded by the base times the largest rank multiplier.
+            let ranks = &plan.full_master.live.gekiso.ranks;
+            let percent = ranks.iter().map(|row| row[3]).max().unwrap_or(0);
+            let award = (1.0 + f64::from(percent) / 100.0).next_up();
+            let matching = objective.ordered_snapshot_programs && ranks.iter().all(|row| row[3] >= 0)
+                && objective.songs.iter().all(|song| {
+                    let kernel = &song.adapter.kernel;
+                    if !kernel.chart.setup.fevers.windows(2).all(|ranges| ranges[0].1 < ranges[1].0) { return false; }
+                    let bound = song.adapter.deterministic.as_ref().unwrap();
+                    let skill = (0..kernel.members.len()).flat_map(|member| (-1..kernel.snaps.len() as i32)
+                        .map(move |snap| bound.weight(member, snap, false))).fold(0.0_f64, f64::max);
+                    let cap = bound.score(Totals { power: song.power_cap, skill: (5.0 * skill).next_up(), ..Totals::default() });
+                    ((cap + kernel.chart.notes.len() as f64 + 1.0).next_up() * award).next_up() < i32::MAX as f64
+                });
+            let mut target = sections::Wrapper::new(&mut objective, &env, section_charts.as_ref().unwrap(), music, plan, floor_rank, matching);
             env.run_proof(&mut target, run, None, Some(&mut accept), traversal)?
         } else {
             env.run_proof(&mut objective, run, None, Some(&mut accept), traversal)?

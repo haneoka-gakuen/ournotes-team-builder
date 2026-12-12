@@ -144,7 +144,7 @@ pub(crate) struct NoteMemo {
     cells: usize,
     rush: i32,
     luck_variants: usize,
-    states: RefCell<FxHashMap<[u64; 3], NoteCells>>,
+    states: RefCell<FxHashMap<[u64; 2], NoteCells>>,
 }
 impl NoteMemo {
     fn new(calculator: &Calculator<'_>, maximum: usize) -> Self {
@@ -171,12 +171,14 @@ impl NoteMemo {
         }
         let rush = calculator.tables.gekiso.rush_percent.wrapping_add(100).min(200);
         let luck_variants = if rush == 100 { 1 } else { 2 };
-        let cells = base_count.checked_mul(combos.len()).and_then(|n| n.checked_mul(2))
+        // Each row contains only the note bases for one observed effective
+        // combo multiplier. Unreached combo tiers need no score cells.
+        let cells = base_count.checked_mul(2)
             .and_then(|n| n.checked_mul(luck_variants)).unwrap_or(usize::MAX);
         Self { bases, base_ids, combo_ids, combos, cells, rush, luck_variants, states: RefCell::new(FxHashMap::default()) }
     }
-    fn state(&self, combo: f64, up: f64, gekiso: u64) -> Option<NoteCells> {
-        let key = [combo.to_bits(), up.to_bits(), gekiso];
+    fn state(&self, combo_factor: f64, up: f64) -> Option<NoteCells> {
+        let key = [combo_factor.to_bits(), up.to_bits()];
         let mut states = self.states.borrow_mut();
         if let Some(row) = states.get(&key) { return Some(Rc::clone(row)); }
         let limit = 4 * 1024 * 1024 / std::mem::size_of::<i32>();
@@ -204,7 +206,7 @@ pub struct Calculator<'a> {
     memo_ups: [f64; 7],
     memo_grades: u8,
     memo_dirty: bool,
-    memo_gekiso: u64,
+    memo_combo_factor: u64,
 }
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) struct CachedCombos {
@@ -251,7 +253,7 @@ impl<'a> Calculator<'a> {
             memo_ups: [0.0; 7],
             memo_grades: 0,
             memo_dirty: true,
-            memo_gekiso: 0,
+            memo_combo_factor: 0,
         }
     }
     pub(crate) fn share_note_memo(&mut self, shared: &mut Option<Rc<NoteMemo>>, maximum: usize) {
@@ -270,14 +272,15 @@ impl<'a> Calculator<'a> {
         let memo = self.memo.as_ref().unwrap();
         let grade_index = grade as usize;
         if grade_index >= self.memo_rows.len() { return Ok(None); }
-        if self.memo_dirty || self.memo_gekiso != gekiso.to_bits() {
-            self.memo_gekiso = gekiso.to_bits();
-            self.memo_grades = 0;
-            self.memo_dirty = false;
-        }
         let Some(&base) = memo.base_ids.get(op as usize).and_then(|row| row.get(grade_index)) else { return Ok(None); };
         if base == 0 { return Ok(None); }
         let Some(&bucket) = memo.combo_ids.get(combo as usize) else { return Ok(None); };
+        let combo_factor = f(gekiso * f(self.factors.combo + memo.combos[bucket]));
+        if self.memo_dirty || self.memo_combo_factor != combo_factor.to_bits() {
+            self.memo_combo_factor = combo_factor.to_bits();
+            self.memo_grades = 0;
+            self.memo_dirty = false;
+        }
         let percent = self.factors.luck.wrapping_add(100).min(200);
         let luck = if percent == 100 { 0 } else if percent == memo.rush { 1 } else { return Ok(None); };
         if self.memo_grades & (1 << grade_index) == 0 {
@@ -288,15 +291,14 @@ impl<'a> Calculator<'a> {
             });
             self.memo_rows[grade_index] = match previous {
                 Some(index) => self.memo_rows[index].clone(),
-                None => memo.state(self.factors.combo, up, self.memo_gekiso),
+                None => memo.state(combo_factor, up),
             };
             self.memo_grades |= 1 << grade_index;
         }
         let Some(row) = &self.memo_rows[grade_index] else { return Ok(None); };
-        let index = (((base as usize - 1) * memo.combos.len() + bucket) * 2 + usize::from(life <= 0)) * memo.luck_variants + luck;
+        let index = ((base as usize - 1) * 2 + usize::from(life <= 0)) * memo.luck_variants + luck;
         let cached = row[index].get();
         if cached != MISSING_SCORE { return Ok(Some(cached)); }
-        let combo_factor = f(gekiso * f(self.factors.combo + memo.combos[bucket]));
         let score_up = self.memo_ups[grade_index];
         let luck = f(f(percent as f64) / 100.0);
         let value = self.core(life, op, grade, combo_factor, score_up, luck)?;
@@ -557,6 +559,7 @@ pub struct Incremental<'a> {
     previous: i32,
     added: i32,
     last_command: i32,
+    last_factor_frame: i32,
     pub score: i32,
     fixed: Vec<(i32, i32)>,
     pending_fixed: Option<(i32, i32)>,
@@ -583,6 +586,7 @@ impl<'a> Incremental<'a> {
             previous: -1,
             added: -1,
             last_command: -1,
+            last_factor_frame: -1,
             score: 0,
             fixed: Vec::new(),
             pending_fixed: None,
@@ -620,6 +624,7 @@ impl<'a> Incremental<'a> {
         self.previous = -1;
         self.added = -1;
         self.last_command = -1;
+        self.last_factor_frame = -1;
     }
     pub(crate) fn note_factor_commands(&self) -> Vec<(i32, i32)> {
         self.factors
@@ -672,7 +677,10 @@ impl<'a> Incremental<'a> {
         if write > read { return false; }
         // An integer note subtotal can be appended without an intermediate
         // calculation if that calculation would only rewind integer scores.
-        self.previous > read as i32 || read - write > 8 || (write..=read).any(|frame| {
+        if self.previous > read as i32 { return true; }
+        if (write as i32) > self.last_factor_frame { return false; }
+        if self.last_factor_frame <= read as i32 { return true; }
+        read - write > 8 || (write..=read).any(|frame| {
             !self.factors[frame / FRAMES_PER_CHUNK][frame % FRAMES_PER_CHUNK].is_empty()
         })
     }
@@ -730,6 +738,7 @@ impl<'a> Incremental<'a> {
         }
         if !self.record_only {
             let frame = self.file(command.time);
+            self.last_factor_frame = self.last_factor_frame.max(frame as i32);
             self.mark(frame);
             Rc::make_mut(&mut self.factors[frame / FRAMES_PER_CHUNK])[frame % FRAMES_PER_CHUNK].push(command);
         }

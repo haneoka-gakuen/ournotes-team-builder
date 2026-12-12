@@ -197,6 +197,7 @@ pub struct LiveCore {
     play_bounds: Option<PlayBounds>,
     scores: HashMap<(i32, [usize; 5]), Arc<Scores>>,
     power_curves: HashMap<[usize; 5], (i32, [f64; 3], [f64; 3])>,
+    reward_curves: Option<HashMap<[usize; 5], (i32, Vec<f64>)>>,
     score_order: VecDeque<(i32, [usize; 5])>,
     snap_power: Arc<Vec<f64>>,
     power_width: usize,
@@ -766,6 +767,7 @@ impl LiveCore {
             play_bounds,
             scores: HashMap::new(),
             power_curves: HashMap::new(),
+            reward_curves: None,
             score_order: VecDeque::new(),
             snap_power: Arc::new(Vec::new()),
             power_width: 0,
@@ -946,6 +948,17 @@ impl LiveCore {
         let scores = Arc::new(scores);
         if let Some(curve) = curve {
             let key = self.curve_key(team, ids);
+            if let Some(curves) = &mut self.reward_curves {
+                // Rank counts only need the sorted multiset. Keep physical slot
+                // order in the key, including at-start conversion priority.
+                if curves.len() >= 512 { curves.clear(); }
+                if curves.get(&ids).is_none_or(|(anchor, _)| *anchor <= power) {
+                    let mut values = curve.orders;
+                    values.sort_unstable_by(f64::total_cmp);
+                    curves.insert(ids, (power, values));
+                }
+            }
+            let curve = curve.summary;
             if self.power_curves.len() >= 4096 {
                 self.power_curves.clear();
             }
@@ -996,6 +1009,20 @@ impl LiveCore {
         }
         ids
     }
+    pub(crate) fn track_reward_orders(&mut self) {
+        if self.broad_play { self.reward_curves = Some(Default::default()); }
+    }
+    pub(crate) fn reward_order_curve(&self, members: &[usize], snaps: &[i32], power: f64) -> Option<(&[f64], f64)> {
+        if !(1.0..=i32::MAX as f64).contains(&power) { return None; }
+        let ids = std::array::from_fn(|slot| self.shape(members[slot], snaps[slot]));
+        let (anchor, orders) = self.reward_curves.as_ref()?.get(&ids)?;
+        Some((orders, Self::power_curve_scale(power, *anchor)))
+    }
+    fn power_curve_scale(power: f64, anchor: i32) -> f64 {
+        let unit = 2.0_f64.powi(-24);
+        let rounding = ((1.0 + unit) / (1.0 - unit)).powi(12).next_up();
+        ((power / anchor as f64).next_up() * rounding).next_up()
+    }
     fn power_upper(&self, team: &Team, power: f64, criterion: Criterion) -> Option<f64> {
         if !(1.0..=i32::MAX as f64).contains(&power) {
             return None;
@@ -1009,9 +1036,7 @@ impl LiveCore {
             Criterion::Max => 2,
         };
         let value = curve[index];
-        let unit = 2.0_f64.powi(-24);
-        let rounding = ((1.0 + unit) / (1.0 - unit)).powi(12).next_up();
-        let upper = ((value * (power / *anchor as f64).next_up()).next_up() * rounding).next_up();
+        let upper = (value * Self::power_curve_scale(power, *anchor)).next_up();
         Some(if power <= *anchor as f64 {
             upper.min(exact[index])
         } else {
@@ -1342,6 +1367,96 @@ impl LiveCore {
             skill: dp[31],
             ..Totals::default()
         })
+    }
+    pub(crate) fn prepare_power_table(&mut self, power: Arc<Vec<f64>>, width: usize) {
+        if self.power_width != width || !Arc::ptr_eq(&self.snap_power, &power) {
+            self.played_assignment = None;
+            for domain in self.played_domains.values_mut() {
+                let bytes = domain.rows.values().map(|row| row.bytes).sum::<usize>()
+                    + domain.rows.capacity() * 128;
+                domain.rows = FxHashMap::default();
+                domain.bytes -= bytes;
+                self.played_bytes -= bytes;
+            }
+        }
+        self.snap_power = power;
+        self.power_width = width;
+    }
+    pub(crate) fn supports_play_domains(&self) -> bool { self.broad_play }
+    pub(crate) fn set_assignment_power(&mut self, power: f64) {
+        self.base_power = power;
+        if let Some(domain) = &mut self.played_assignment { domain.power = power; }
+    }
+    pub(crate) fn play_domains(
+        &mut self, members: &[usize], options: &[Vec<i32>], refined: bool,
+    ) -> Option<Vec<Vec<Vec<i32>>>> {
+        if !self.broad_play || refined && !self.recovery_observable(members, options) { return None; }
+        let mut split = false;
+        let domains = members.iter().zip(options).map(|(&member, choices)| {
+            let mut groups: Vec<(usize, Vec<i32>)> = Vec::new();
+            for &snap in choices {
+                let program = self.program(member, snap);
+                let key = if refined { program } else { self.program_converters[program] };
+                if let Some((_, group)) = groups.iter_mut().find(|(id, _)| *id == key) {
+                    group.push(snap);
+                } else {
+                    groups.push((key, vec![snap]));
+                }
+            }
+            split |= groups.len() > 1;
+            groups.into_iter().map(|(_, group)| group).collect()
+        }).collect();
+        (!refined || split).then_some(domains)
+    }
+    pub(crate) fn prepare_play_roster(&mut self, members: &[usize], options: &[Vec<i32>]) {
+        self.played_assignment = None;
+        if self.broad_play
+            && members.iter().zip(options).all(|(&member, row)| {
+                !row.is_empty()
+                    && row.iter().all(|&snap| {
+                        self.program(member, snap) == self.program(member, row[0])
+                    })
+            })
+        {
+            self.prepare_played_assignment(members, options, false, false);
+        }
+    }
+    pub(crate) fn prepare_play_domain(&mut self, members: &[usize], options: &[Vec<i32>], complete: bool) {
+        if !self.broad_play { self.prepare_play_roster(members, options); return; }
+        self.played_assignment = None;
+        let converters_fixed = members.iter().zip(options).all(|(&member, row)| {
+            let first = self.program_converters[self.program(member, row[0])];
+            row.iter().all(|&snap| self.program_converters[self.program(member, snap)] == first)
+        });
+        if complete || converters_fixed {
+            let ignore_recovery = !self.recovery_observable(members, options);
+            let relaxed = !ignore_recovery
+                && members.iter().zip(options).any(|(&member, choices)| {
+                    choices.iter().any(|&snap| {
+                        self.program(member, snap) != self.program(member, choices[0])
+                    })
+                });
+            self.prepare_played_assignment(members, options, ignore_recovery, relaxed);
+        }
+    }
+    fn played_score_terms(&self, assigned: &[i32], from: usize, maximum: bool) -> Option<(f64, f64)> {
+        let domain = self.played_assignment.as_ref()?;
+        let rows = &domain.rows;
+        let mut skill = 0.0;
+        for (index, row) in rows.iter().enumerate() {
+            let weight = row
+                .iter()
+                .filter(|entry| self.played_allowed[index][(entry.0 + 1) as usize]
+                    && (index >= from || assigned[index] == entry.0))
+                .map(|entry| if maximum { entry.2 } else { entry.1 })
+                .fold(f64::NEG_INFINITY, f64::max);
+            skill = (skill + weight).next_up();
+        }
+        Some((if maximum { domain.base.1 } else { domain.base.0 }, skill))
+    }
+    pub(crate) fn played_score_upper(&self, power: f64, assigned: &[i32], from: usize, maximum: bool) -> Option<f64> {
+        let (base, skill) = self.played_score_terms(assigned, from, maximum)?;
+        Some(power * (base + skill) * ((1.0 + RELATIVE_ERROR) / self.input.converted_count as f64))
     }
     fn program(&self, member: usize, snap: i32) -> usize {
         self.program_ids[self.at(member, snap)]
@@ -1956,125 +2071,24 @@ impl Objective for LiveObjective {
         }
     }
     fn prepare_power(&mut self, power: Arc<Vec<f64>>, width: usize) {
-        if self.core.power_width != width || !Arc::ptr_eq(&self.core.snap_power, &power) {
-            self.core.played_assignment = None;
-            for domain in self.core.played_domains.values_mut() {
-                let bytes = domain.rows.values().map(|row| row.bytes).sum::<usize>()
-                    + domain.rows.capacity() * 128;
-                domain.rows = FxHashMap::default();
-                domain.bytes -= bytes;
-                self.core.played_bytes -= bytes;
-            }
-        }
-        self.core.snap_power = power;
-        self.core.power_width = width;
+        self.core.prepare_power_table(power, width);
     }
     fn prepare_assignment_power(&mut self, power: f64) {
-        self.core.base_power = power;
+        self.core.set_assignment_power(power);
     }
-    fn assignment_domains(
-        &mut self,
-        members: &[usize],
-        options: &[Vec<i32>],
-    ) -> Option<Vec<Vec<Vec<i32>>>> {
-        if !self.core.broad_play {
-            return None;
-        }
-        Some(
-            members
-                .iter()
-                .zip(options)
-                .map(|(&member, choices)| {
-                    let mut groups: Vec<(usize, Vec<i32>)> = Vec::new();
-                    for &snap in choices {
-                        let key = self.core.program_converters[self.core.program(member, snap)];
-                        if let Some((_, group)) =
-                            groups.iter_mut().find(|(profile, _)| *profile == key)
-                        {
-                            group.push(snap);
-                        } else {
-                            groups.push((key, vec![snap]));
-                        }
-                    }
-                    groups.into_iter().map(|(_, group)| group).collect()
-                })
-                .collect(),
-        )
+    fn assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        self.core.play_domains(members, options, false)
     }
     fn prepare_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
-        self.core.played_assignment = None;
-        if self.core.broad_play
-            && members.iter().zip(options).all(|(&member, row)| {
-                !row.is_empty()
-                    && row.iter().all(|&snap| {
-                        self.core.program(member, snap) == self.core.program(member, row[0])
-                    })
-            })
-        {
-            self.core.prepare_played_assignment(members, options, false, false);
-        }
-        if self.max_bounds() {
-            self.core.prepare_max(members, options);
-        }
+        self.core.prepare_play_roster(members, options);
+        if self.max_bounds() { self.core.prepare_max(members, options); }
     }
-    fn refine_assignment_domains(
-        &mut self,
-        members: &[usize],
-        options: &[Vec<i32>],
-    ) -> Option<Vec<Vec<Vec<i32>>>> {
-        if !self.core.broad_play || !self.core.recovery_observable(members, options) {
-            return None;
-        }
-        let mut split = false;
-        let groups = members
-            .iter()
-            .zip(options)
-            .map(|(&member, choices)| {
-                let mut groups: Vec<(usize, Vec<i32>)> = Vec::new();
-                for &snap in choices {
-                    let key = self.core.program(member, snap);
-                    if let Some((_, group)) = groups.iter_mut().find(|(program, _)| *program == key)
-                    {
-                        group.push(snap);
-                    } else {
-                        groups.push((key, vec![snap]));
-                    }
-                }
-                split |= groups.len() > 1;
-                groups.into_iter().map(|(_, group)| group).collect()
-            })
-            .collect();
-        split.then_some(groups)
+    fn refine_assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        self.core.play_domains(members, options, true)
     }
-    fn prepare_assignment_domain(
-        &mut self,
-        members: &[usize],
-        options: &[Vec<i32>],
-        complete: bool,
-    ) {
-        if !self.core.broad_play {
-            self.prepare_assignment(members, options);
-            return;
-        }
-        self.core.played_assignment = None;
-        let converters_fixed = members.iter().zip(options).all(|(&member, row)| {
-            let first = self.core.program_converters[self.core.program(member, row[0])];
-            row.iter().all(|&snap| self.core.program_converters[self.core.program(member, snap)] == first)
-        });
-        if complete || converters_fixed {
-            let ignore_recovery = !self.core.recovery_observable(members, options);
-            let relaxed = !ignore_recovery
-                && members.iter().zip(options).any(|(&member, choices)| {
-                    choices.iter().any(|&snap| {
-                        self.core.program(member, snap) != self.core.program(member, choices[0])
-                    })
-                });
-            self.core
-                .prepare_played_assignment(members, options, ignore_recovery, relaxed);
-        }
-        if self.max_bounds() {
-            self.core.prepare_max(members, options);
-        }
+    fn prepare_assignment_domain(&mut self, members: &[usize], options: &[Vec<i32>], complete: bool) {
+        self.core.prepare_play_domain(members, options, complete);
+        if self.max_bounds() { self.core.prepare_max(members, options); }
     }
     fn partial_assignment_domains(&self) -> bool {
         !self.core.broad_play || self.max_bounds()
@@ -2089,20 +2103,10 @@ impl Objective for LiveObjective {
         limit: f64,
     ) -> Option<f64> {
         if let Some(domain) = &self.core.played_assignment {
-            let (base, rows) = (&domain.base, &domain.rows);
-            let mut skill = 0.0;
+            let rows = &domain.rows;
             let maximum = self.target.is_some() || self.criterion == Criterion::Max;
-            for (index, row) in rows.iter().enumerate() {
-                let weight = row
-                    .iter()
-                    .filter(|entry| self.core.played_allowed[index][(entry.0 + 1) as usize]
-                        && (index >= from || assigned[index] == entry.0))
-                    .map(|entry| if maximum { entry.2 } else { entry.1 })
-                    .fold(f64::NEG_INFINITY, f64::max);
-                skill = (skill + weight).next_up();
-            }
+            let (base_skill, skill) = self.core.played_score_terms(assigned, from, maximum)?;
             let scale = (1.0 + RELATIVE_ERROR) / self.core.input.converted_count as f64;
-            let base_skill = if maximum { base.1 } else { base.0 };
             let mut high = totals.power * (base_skill + skill) * scale;
             if self.target_max_bound(high) < limit {
                 return Some(self.target_max_bound(high));

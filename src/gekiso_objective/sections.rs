@@ -455,6 +455,8 @@ pub(super) struct Wrapper<'a, 'b> {
     pub plan: &'b Plan,
     programs: HashMap<Performer, usize>,
     ids: HashMap<(usize, i32), usize>,
+    assignment_classes: HashMap<(u32, usize), u32>,
+    allow_matching: bool,
     fields: crate::support_aliases::ContextFields,
     actors: HashMap<(usize, i32), Option<usize>>,
     metric_ranks: HashMap<[usize; 5], [f64; 2]>,
@@ -480,6 +482,7 @@ impl<'a, 'b> Wrapper<'a, 'b> {
         music: &'b [Music],
         plan: &'b Plan,
         floor_rank: Option<[f64; 3]>,
+        allow_matching: bool,
     ) -> Self {
         let mut metric_master = env.master.clone();
         let reused = plan.reuse.borrow_mut().take().unwrap_or_default();
@@ -624,6 +627,8 @@ impl<'a, 'b> Wrapper<'a, 'b> {
             floor_rank,
             programs: HashMap::default(),
             ids: HashMap::default(),
+            assignment_classes: HashMap::default(),
+            allow_matching,
             fields,
             metric_master,
             inert_snapshots,
@@ -1014,6 +1019,18 @@ impl Objective for Wrapper<'_, '_> {
     }
     fn member_bonus(&self, member: usize) -> f64 {
         self.base.member_bonus(member)
+    }
+    fn filter_preserves_snapshot_programs(&self) -> bool {
+        self.allow_matching && self.metric_bounds
+            && ((!self.base.has_team_filter() && self.plan.minimum_window.is_none()) || self.base.filter_preserves_snapshot_programs())
+    }
+    fn snap_program_class(&mut self, member: usize, snap: i32) -> Option<(u32, u8)> {
+        let (score, quota) = self.base.snap_program_class(member, snap)?;
+        // With identical base-score programs and section performers, the legal
+        // maximum-power assignment preserves the section counts and score floor.
+        let metric = self.metric_actor(member, snap)?;
+        let next = self.assignment_classes.len() as u32;
+        Some((*self.assignment_classes.entry((score, metric)).or_insert(next), quota))
     }
     fn conditional_snap_dominance(&self) -> bool {
         true
