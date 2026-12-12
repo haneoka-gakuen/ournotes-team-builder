@@ -855,7 +855,7 @@ impl Engine {
                 })
                 .collect();
             Ok(
-                json!({"results":[{"song":if shared {Value::Null}else{songs[0].clone()},"hits":hits,"proven":proven,"bound":output.bound,"stats":stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,
+                json!({"results":[{"song":if shared {Value::Null}else{songs[0].clone()},"hits":hits,"proven":proven,"positionDomain":"physical","bound":output.bound,"stats":stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,
             "stopReason":if proven {"complete"}else if now()>=deadline {"budget"}else{"cancelled"}}),
             )
         })();

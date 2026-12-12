@@ -1821,6 +1821,7 @@ impl Engine {
         let seeds: Vec<i32> = (0..seed_count).collect();
         let criterion = Criterion::from_value(&goal["criterion"]);
         let constraints = constraints(&self.master, &request["constraints"], &cards.members, &cards.snaps);
+        let physical = gekiso_objective::locked_roster(&constraints).is_some() && master::rows(&goal["opponents"]).is_empty();
         let k = master::number(&request["k"], 1.0).max(1.0) as usize;
         let deadline = request["deadline"].as_f64().unwrap_or_else(|| {
             request["timeLimitMs"]
@@ -1962,7 +1963,7 @@ impl Engine {
         }
         self.gekiso_cache.replace(Some((cache_key, chart)));
         Ok(
-            json!({"results":[{"song":song,"hits":hits,"proven":output.proven,"bound":output.bound,"stats":output.stats}],"overall":hits,"unknownCards":cards.unknown,"elapsedMs":now()-started}),
+            json!({"results":[{"song":song,"hits":hits,"proven":output.proven,"positionDomain":if physical {"physical"} else {"canonical"},"bound":output.bound,"stats":output.stats}],"overall":hits,"unknownCards":cards.unknown,"elapsedMs":now()-started}),
         )
     }
 }
@@ -2535,7 +2536,7 @@ impl Engine {
         let mut base_input = input.clone();
         base_input["request"]["k"] = json!(1);
         let callback = crate::progress::callback();
-        let base = crate::progress::with_callback(None, || self.run(&base_input, started, now))?;
+        let base = crate::progress::with_callback(None, || self.run_scoped(&base_input, started, now))?;
         let best = |out: &Value| {
             out["overall"][0]["key"]
                 .as_f64()
@@ -2586,7 +2587,7 @@ impl Engine {
             }
             let mut next = base_input.clone();
             next["request"][*kind][*index]["maximize"] = json!(true);
-            let out = crate::progress::with_callback(None, || self.run(&next, now(), now))?;
+            let out = crate::progress::with_callback(None, || self.run_scoped(&next, now(), now))?;
             let value = best(&out);
             rows.push(json!({"kind":kind,"key":key,"value":value,"gain":value-base_key,"team":out["overall"][0]}));
             crate::progress::send(
@@ -2741,7 +2742,56 @@ impl Engine {
         }
         Ok(json!({"songs":out}))
     }
+    fn gekiso_resume_scope(&self, request: &Value) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if !self.trusted_scores || request["goal"]["kind"] != "gekiso" { return None; }
+        let mut parameters = request.as_object()?.clone();
+        for key in ["deadline", "timeLimitMs", "requestId", "seeds", "completed", "shard"] {
+            parameters.remove(key);
+        }
+        let mut hash = rustc_hash::FxHasher::default();
+        self.master.server.hash(&mut hash);
+        self.master.release_id.hash(&mut hash);
+        serde_json::to_vec(&parameters).ok()?.hash(&mut hash);
+        Some(hash.finish())
+    }
+
+    fn gekiso_resume_record(&self, scope: u64, request: &Value, song: &Value) -> Option<Value> {
+        use std::hash::{Hash, Hasher};
+        let id = master::int(&song["songId"]);
+        let difficulty = master::int(&song["difficulty"]);
+        let source = self.sources.get(&(id, difficulty))?;
+        let music = self.master.songs.get(&id)?;
+        let mut hash = rustc_hash::FxHasher::default();
+        (scope, id, difficulty).hash(&mut hash);
+        music.music_type.hash(&mut hash);
+        music.missions.hash(&mut hash);
+        serde_json::to_vec(source).ok()?.hash(&mut hash);
+        Some(json!({"version":1,"scope":format!("{:016x}", hash.finish()),"shard":request["shard"]}))
+    }
     pub fn run(
+        &mut self,
+        input: &Value,
+        started: f64,
+        now: &dyn Fn() -> f64,
+    ) -> Result<Value, String> {
+        let mut response = self.run_scoped(input, started, now)?;
+        let goal = &input["request"]["goal"];
+        if goal["kind"] == "gekiso" || goal["gekiso"].is_object() {
+            for row in response["results"].as_array_mut().into_iter().flatten() {
+                let physical = goal["kind"] == "gekiso" && row["positionDomain"] == "physical";
+                let complete = row["proven"] == true;
+                row["allPositionsProven"] = json!(physical && complete);
+                if !physical {
+                    row["positionDomain"] = json!("canonical");
+                    row["canonicalComplete"] = json!(complete);
+                    row["proven"] = json!(false);
+                }
+            }
+        }
+        Ok(response)
+    }
+    fn run_scoped(
         &mut self,
         input: &Value,
         started: f64,
@@ -2764,10 +2814,25 @@ impl Engine {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if input["request"]["shard"].is_object() {
-            return crate::parallel::serial(|| self.run_inner(input, started, now));
+        let mut out = if request["shard"].is_object() {
+            crate::parallel::serial(|| self.run_inner(input, started, now))
+        } else { self.run_inner(input, started, now) }?;
+        #[cfg(target_arch = "wasm32")]
+        let mut out = self.run_inner(input, started, now)?;
+        if let Some(rows) = out["results"].as_array_mut() {
+            let reusable = |row: &Value| row["positionDomain"] == "physical" && row["song"].is_object()
+                && row["proven"] == true && row["physicalProof"].is_null();
+            if request["seedOnly"] != true && rows.iter().any(reusable) {
+                if let Some(scope) = self.gekiso_resume_scope(request) {
+                    for row in rows.iter_mut().filter(|row| reusable(row)) {
+                        if let Some(proof) = self.gekiso_resume_record(scope, request, &row["song"]) {
+                            row["physicalProof"] = proof;
+                        }
+                    }
+                }
+            }
         }
-        self.run_inner(input, started, now)
+        Ok(out)
     }
     fn run_inner(
         &mut self,
@@ -2810,7 +2875,7 @@ impl Engine {
         if input["request"]["goal"]["arena"]["objective"]=="sections" {return self.run_arena_sections(input,started,now);}
         if input["request"]["songRules"].is_object() {
             let (mut scoped, scoped_input) = self.song_rule_view(input)?;
-            let mut result = scoped.run(&scoped_input, started, now)?;
+            let mut result = scoped.run_scoped(&scoped_input, started, now)?;
             result["cachedCharts"] = json!(self.cached_chart_keys());
             return Ok(result);
         }
@@ -2818,7 +2883,7 @@ impl Engine {
             return self.run_arena(input, started, now);
         }
         if self.planner_scope(input).is_some() {
-            return self.with_planner(input,|scoped,input|scoped.run(input,started,now));
+            return self.with_planner(input,|scoped,input|scoped.run_scoped(input,started,now));
         }
         if input["request"]["goal"]["kind"] == "event" && !input["request"]["goal"]["rewardPlan"].is_null()
             && (input["request"]["resolveRewardPlan"] == true || !input["request"]["goal"]["rewardPlan"]["autoCp"].is_null()) {
@@ -2888,12 +2953,18 @@ impl Engine {
         let mut results = Vec::new();
         let mut overall = Vec::new();
         let mut unknown = Value::Null;
+        let resume_scope = (!request["completed"].is_null()).then(|| self.gekiso_resume_scope(request)).flatten();
         for (index, song) in songs.iter().enumerate() {
             crate::progress::song(song);
-            if let Some(done) = master::rows(&request["completed"])
-                .into_iter()
-                .find(|r| r["song"] == *song && r["proven"] == true)
-            {
+            let done = master::rows(&request["completed"]).into_iter().find(|row| row["song"] == *song && row["proven"] == true);
+            let reusable = if done.is_some() && (goal["kind"] == "gekiso" || goal["gekiso"].is_object()) {
+                if let Some(scope) = resume_scope {
+                    self.load_source(input, song)?;
+                    self.gekiso_resume_record(scope, request, song)
+                        .is_some_and(|proof| done.is_some_and(|row| row["physicalProof"] == proof))
+                } else { false }
+            } else { true };
+            if let Some(done) = done.filter(|_| reusable) {
                 results.push(done.clone());
                 overall.extend(master::rows(&done["hits"]).into_iter().cloned());
                 continue;
@@ -4030,7 +4101,7 @@ impl Engine {
             if deadline.is_finite() {
                 trial["request"]["deadline"] = json!(deadline);
             }
-            challenge = self.run(&trial, started, now)?;
+            challenge = self.run_scoped(&trial, started, now)?;
         }
         if master::rows(&challenge["results"])
             .into_iter()

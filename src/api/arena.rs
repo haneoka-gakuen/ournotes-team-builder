@@ -177,7 +177,7 @@ impl Engine {
             let (scoped, scoped_input, songs, sources) = self.arena_view(input)?;
             if input["request"]["goal"]["arena"]["mode"] != "shared" {
                 let mut scoped = scoped;
-                let mut result = scoped.run(&scoped_input, started, now)?;
+                let mut result = scoped.run_scoped(&scoped_input, started, now)?;
                 result["cachedCharts"] = json!(self.cached_chart_keys());
                 return Ok(result);
             }
@@ -310,6 +310,8 @@ impl Engine {
         if seeded && (!floor.is_finite() || initial.is_empty()) {
             return Err("shared-seed-invalid".into());
         }
+        let limits = constraints(&self.master, &request["constraints"], &cards.members, &cards.snaps);
+        let physical = reference_proof.is_some() || gekiso_objective::locked_roster(&limits).is_some();
         let output = gekiso_objective::search_shared(gekiso_objective::SharedInput {
             env: gekiso_objective::Environment {
                 master,
@@ -317,7 +319,7 @@ impl Engine {
                 members: &cards.members,
                 snaps: &cards.snaps,
                 music: Some(&music[0]),
-                constraints: constraints(&self.master, &request["constraints"], &cards.members, &cards.snaps),
+                constraints: limits,
                 now,
                 generation: crate::cancellation_generation(),
                 window_policy: minimum_just_window,
@@ -353,7 +355,7 @@ impl Engine {
             .iter()
             .map(encode)
             .collect();
-        let mut result = json!({"results":[{"song":song,"hits":hits,"proven":output.proven,"bound":output.bound,"stats":output.stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,"stopReason":if output.proven {"complete"} else if now() >= deadline {"budget"} else {"cancelled"}});
+        let mut result = json!({"results":[{"song":song,"hits":hits,"proven":output.proven,"positionDomain":if physical {"physical"} else {"canonical"},"bound":output.bound,"stats":output.stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,"stopReason":if output.proven {"complete"} else if now() >= deadline {"budget"} else {"cancelled"}});
         if seeded {
             result["results"][0]["floor"] = json!(floor);
         }

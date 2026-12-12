@@ -48,21 +48,18 @@ impl Engine {
             cal["goal"]["rewardPlan"] = json!(challenge_plan);
             let response =
                 progress::with_callback(None, || self.run_inner(&calibration, started, now))?;
-            if master::rows(&response["results"])
-                .iter()
-                .any(|row| row["proven"] != true)
-                || response["overall"][0].is_null()
-            {
+            let challenge_rows = master::rows(&response["results"]);
+            let complete = !challenge_rows.is_empty() && challenge_rows.iter().all(|row| row["proven"] == true);
+            if !complete || response["overall"][0].is_null() {
                 let songs = master::rows(&request["goal"]["songs"]);
-                let songs = if songs.is_empty() {
-                    vec![&Value::Null]
-                } else {
-                    songs
-                };
-                return Ok(
-                    json!({"results":songs.iter().map(|song|json!({"song":song,"hits":[],"proven":false,"bound":null,"stats":crate::search::Stats::default()})).collect::<Vec<_>>(),
-                    "overall":[],"unknownCards":response["unknownCards"],"elapsedMs":now()-started,"stopReason":response["stopReason"]}),
-                );
+                let songs = if songs.is_empty() || request["aggregation"] == "mean" { vec![&Value::Null] } else { songs };
+                return Ok(json!({
+                    "results": songs.iter().map(|song| json!({
+                        "song": song, "hits": [], "proven": complete, "bound": null, "stats": crate::search::Stats::default(),
+                    })).collect::<Vec<_>>(),
+                    "overall": [], "unknownCards": response["unknownCards"], "elapsedMs": now()-started,
+                    "stopReason": if complete { json!("complete") } else { response["stopReason"].clone() }
+                }));
             }
             let best = Fraction::from_json(&response["overall"][0]["rewardRanking"][0])
                 .ok_or("reward-plan-calibration")?;

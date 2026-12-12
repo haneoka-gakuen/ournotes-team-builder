@@ -30,6 +30,7 @@ pub(super) struct Prepared<'a> {
     suffix: [RepairGrades; 6],
     domain: u64,
     cache_limit: usize,
+    joint_candidate: bool,
     variants: HashMap<
         RepairGrades,
         (
@@ -239,8 +240,40 @@ impl<'a> Prepared<'a> {
             suffix: [RepairGrades::default(); 6],
             domain: 0,
             cache_limit,
+            joint_candidate: false,
             variants: HashMap::default(),
         })
+    }
+    pub(super) fn for_joint_candidate(mut self) -> Self {
+        self.joint_candidate = true;
+        self
+    }
+
+    pub(super) fn domain_grade(&self, members: &[usize], options: &[Vec<i32>]) -> [u8; 2] {
+        members
+            .iter()
+            .zip(options)
+            .flat_map(|(&member, row)| {
+                row.iter()
+                    .map(move |&snap| self.rows[member * self.width + (snap + 1) as usize])
+            })
+            .fold(RepairGrades::default(), RepairGrades::join)
+            .0
+    }
+
+    /// The joint search adds each chart's certified coefficient rows before
+    /// pricing the common assignment of physical snapshots.
+    pub(super) fn mean_rows(
+        &mut self,
+        chart: &Chart,
+        members: &[usize],
+    ) -> Option<(f64, Vec<f64>)> {
+        self.upper(chart, members, &[], 0, 1.0, Criterion::Mean, None)?;
+        self.variants
+            .get(&self.suffix[0])?
+            .0
+            .as_ref()?
+            .shared_assignment_mean_rows(members)
     }
     pub(super) fn set_power(&mut self, rows: Arc<Vec<f64>>) {
         if self
@@ -402,7 +435,9 @@ impl<'a> Prepared<'a> {
         });
         let bound = bound.as_mut()?;
         if *last != self.domain {
-            if criterion == Criterion::Mean {
+            if self.joint_candidate {
+                bound.prepare_fixed_score_assignment(&self.roster, &self.options);
+            } else if criterion == Criterion::Mean {
                 bound.prepare_mean_prices(&self.roster, &self.options);
             } else {
                 bound.prepare_score_assignment(&self.roster, &self.options);

@@ -50,6 +50,7 @@ struct ReplayProgress {
 struct SongObjective<'k, 'a> {
     adapter: Adapter<'k, 'a>,
     replay_bound: Option<crate::rewards::DeterministicBound>,
+    repair_windows: Option<repair_windows::Prepared<'a>>,
     break_bound: Option<(replay_health::BreakDomain, crate::rewards::DeterministicBound)>,
     music: &'a Music,
     bases: Arc<Vec<power::SlotBase>>,
@@ -358,6 +359,7 @@ struct Combined<'k, 'a> {
     affine: Option<AffineMean>,
     power_groups: Vec<(usize, AffineMean)>,
     section_reference: bool,
+    fixed_pairs: bool,
     warm_seed: bool,
     joint_seed_pending: bool,
     cooperative_floor: bool,
@@ -378,6 +380,7 @@ struct Combined<'k, 'a> {
     joint_options: Vec<Vec<i32>>,
     joint_domain: Vec<[bool; 5]>,
     joint_fixed_luck: bool,
+    joint_repair_grade: Option<[u8; 2]>,
     window_rows: [Option<(f64, Vec<f64>)>; 6],
     window_bounds: [Option<crate::rewards::WindowScoreView>; 6],
     window_score_cache: crate::rewards::WindowScoreCache,
@@ -438,6 +441,7 @@ impl<'k, 'a> Combined<'k, 'a> {
         warm_seed: bool,
         prefer_joint_seed: bool,
         cooperative_floor: bool,
+        open_candidate: bool,
     ) -> Self {
         let master = adapters[0].kernel.master;
         let reference_type = music[0].music_type;
@@ -452,6 +456,9 @@ impl<'k, 'a> Combined<'k, 'a> {
         let mut power_domains: HashMap<(usize, Vec<i64>), (usize, f64)> = HashMap::default();
         let single_chart = adapters.len() == 1;
         let defer_assignment_prices = adapters.len() >= 16;
+        // The common grades are no repair, section-only repair and an opening
+        // repair. Cache additional variants on shorter song lists.
+        let repair_variants = (32 / adapters.len().max(1)).clamp(3, 6);
         let mut songs: Vec<_> = adapters
             .into_iter()
             .zip(music)
@@ -511,6 +518,7 @@ impl<'k, 'a> Combined<'k, 'a> {
                     (next, cap)
                 });
                 let mut break_bound = None;
+                let mut repair_windows = None;
                 let replay_bound = if adapter.deterministic.is_none() && !crate::clock::preparation_expired()
                     && !adapter.kernel.chart.luck
                     && (adapter.kernel.chart.accuracy.great > 0.0 || adapter.kernel.chart.accuracy.miss_every > 0)
@@ -522,6 +530,10 @@ impl<'k, 'a> Combined<'k, 'a> {
                         master, &inputs.relaxed, kernel.chart, members, snaps, &inputs.combo,
                         inputs.limits.dead_after, inputs.opening_grades.as_deref(), &mut None, None, streak_cap,
                     ).ok().flatten();
+                    if open_candidate && full.is_some() {
+                        repair_windows = repair_windows::Prepared::new(master, &inputs.relaxed, kernel.chart, members, snaps, repair_variants)
+                            .map(repair_windows::Prepared::for_joint_candidate);
+                    }
                     if let Some(rules) = inputs.limits.health.as_ref().filter(|_| full.is_some()
                         && replay_breaks_are_damaging(master, kernel.chart)
                         && (inputs.combo_budget > 0 || inputs.limits.grades[1] > 0.0 || inputs.limits.grades[2] > 0.0))
@@ -556,6 +568,7 @@ impl<'k, 'a> Combined<'k, 'a> {
                 SongObjective {
                     adapter,
                     replay_bound,
+                    repair_windows,
                     break_bound,
                     music,
                     bases,
@@ -728,6 +741,7 @@ impl<'k, 'a> Combined<'k, 'a> {
             affine,
             power_groups,
             section_reference: false,
+            fixed_pairs: false,
             warm_seed,
             joint_seed_pending,
             cooperative_floor,
@@ -748,6 +762,7 @@ impl<'k, 'a> Combined<'k, 'a> {
             joint_options: Vec::new(),
             joint_domain: Vec::new(),
             joint_fixed_luck: false,
+            joint_repair_grade: None,
             window_rows: std::array::from_fn(|_| None),
             window_bounds: std::array::from_fn(|_| None),
             window_score_cache: crate::rewards::WindowScoreCache::default(),
@@ -893,7 +908,8 @@ impl<'k, 'a> Combined<'k, 'a> {
         // Keep each exact score or conservative ceiling at its original chart index.
         // The proof and the final objective then perform the same binary64 additions.
         let remaining = std::cell::RefCell::new(bounds.clone());
-        let bounded_settlement = self.section_reference && cutoff.is_some() && count >= 8
+        let scoped_replay = self.songs.iter().any(|song| song.repair_windows.is_some());
+        let bounded_settlement = (self.section_reference && count >= 8 || scoped_replay) && cutoff.is_some()
             && self.songs.iter().all(|song| {
                 let kernel = &song.adapter.kernel;
                 !kernel.chart.luck && kernel.seeds.is_empty()
@@ -943,7 +959,19 @@ impl<'k, 'a> Combined<'k, 'a> {
                 if bounded_settlement { return Ok(ChartSettlement::Deferred); }
             }
             if let Some((target, others)) = local_cutoff {
-                match song.adapter.kernel.bounded_mean_evaluate(team, power as i32, target) {
+                let kernel = &mut song.adapter.kernel;
+                let ceilings = song.repair_windows.as_mut().and_then(|windows| {
+                    windows.order_ceilings(kernel.chart, &team.members, &team.snaps, power as f64)
+                });
+                let value = if let Some(ceilings) = ceilings.filter(|values| {
+                    values.iter().all(|&upper| upper.is_finite() && upper <= 2.5 * target.key)
+                        && !gekiso::replay_random_skills(kernel.master, kernel.chart, &kernel.original_deck(team))
+                }) {
+                    kernel.bounded_mean_from(team, power as i32, target, &ceilings)
+                } else {
+                    kernel.bounded_mean_evaluate(team, power as i32, target)
+                };
+                match value {
                     Ok(Some(search::Evaluation::Pruned(upper))) => {
                         let total = ((others + upper).next_up() * (1.0 + count as f64 * f64::EPSILON)).next_up();
                         let upper = (total / count as f64).next_up();
@@ -1262,6 +1290,8 @@ impl<'k, 'a> Combined<'k, 'a> {
             self.joint = Some(Vec::new());
             return;
         }
+        self.joint_repair_grade = self.songs.iter().find_map(|song| song.repair_windows.as_ref())
+            .map(|windows| windows.domain_grade(&self.roster, &self.joint_options));
         let width = self.songs[0].adapter.kernel.snaps.len() + 1;
         let mut by_power = HashMap::default();
         let mut domains: Vec<Vec<usize>> = Vec::new();
@@ -1278,6 +1308,11 @@ impl<'k, 'a> Combined<'k, 'a> {
         for domain in domains.into_iter().filter(|domain| domain.len() > 1) {
             let rows = domain.into_iter().filter_map(|index| {
                 let song = &mut self.songs[index];
+                if let Some(windows) = &mut song.repair_windows {
+                    if let Some((base, rows)) = windows.mean_rows(song.adapter.kernel.chart, &self.roster) {
+                        return Some((index, base, rows, 0.0, None));
+                    }
+                }
                 let precise = !crate::clock::deadline_expired(crate::clock::preparation_deadline() - 60.0);
                 if precise {
                     if let Some((constant, profiles, allowance)) = song.adapter.kernel
@@ -1562,6 +1597,11 @@ impl<'k, 'a> Combined<'k, 'a> {
                         };
                         upper = upper.min(bound.score_ceiling(members, assigned, from, t.power, Criterion::Mean));
                     }
+                    if let Some(windows) = &mut song.repair_windows {
+                        if let Some(score) = windows.upper(song.adapter.kernel.chart, members, assigned, from, t.power, Criterion::Mean, None) {
+                            upper = upper.min(score);
+                        }
+                    }
                     upper
                 })
                 );
@@ -1722,6 +1762,11 @@ impl Objective for Combined<'_, '_> {
         }
     }
     fn assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        if !self.section_reference {
+            if let Some(groups) = self.songs.iter().find_map(|song| song.repair_windows.as_ref()).and_then(|windows| windows.groups(members, options, false)) {
+                return Some(groups);
+            }
+        }
         if self.window_snapshot_programs && self.section_reference {
             if let [song] = self.songs.as_slice() {
                 if let Some(window) = song.adapter.kernel.just_window.as_ref().filter(|window| window.partial()) {
@@ -1751,6 +1796,11 @@ impl Objective for Combined<'_, '_> {
     }
     fn partial_assignment_domains(&self) -> bool { false }
     fn refine_assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        if !self.section_reference {
+            if let Some(groups) = self.songs.iter().find_map(|song| song.repair_windows.as_ref()).and_then(|windows| windows.groups(members, options, true)) {
+                return Some(groups);
+            }
+        }
         if !self.ordered_snapshot_programs || self.songs.len() < 16 { return None; }
         if let Some(mask) = &self.conversion_mask {
             let width = self.songs[0].adapter.kernel.snaps.len() + 1;
@@ -1798,9 +1848,9 @@ impl Objective for Combined<'_, '_> {
         // A score from another shard cannot decide the identity of a tied result.
         !self.has_team_filter()
     }
-    fn physical_positions(&self) -> bool { self.section_reference }
+    fn physical_positions(&self) -> bool { self.section_reference || self.fixed_pairs }
     fn canonical_leader(&self) -> bool {
-        !self.section_reference && self.songs
+        !self.physical_positions() && self.songs
             .iter()
             .all(|song| song.adapter.canonical_leader())
     }
@@ -2072,7 +2122,9 @@ impl Objective for Combined<'_, '_> {
             });
         let new_luck_envelope = retains_joint && !self.joint_fixed_luck
             && self.joint_options != options && self.fixed_luck_assignments(members, options);
-        if !retains_joint || new_luck_envelope {
+        let changed_repair = retains_joint && self.joint_options != options && self.joint_repair_grade.is_some()
+            && self.songs.iter().find_map(|song| song.repair_windows.as_ref()).map(|windows| windows.domain_grade(members, options)) != self.joint_repair_grade;
+        if !retains_joint || new_luck_envelope || changed_repair {
             self.joint = None;
             self.joint_domain.clear();
             self.joint_fixed_luck = false;
@@ -2196,6 +2248,7 @@ impl Objective for Combined<'_, '_> {
             if let Some(bound) = &mut song.replay_bound {
                 bound.prepare_fixed_score_assignment(members, options);
             }
+            if let Some(windows) = &mut song.repair_windows { windows.prepare(members, options); }
             if let Some((domain, bound)) = &mut song.break_bound {
                 domain.prepare(members, options);
                 bound.prepare_fixed_score_assignment(members, options);
@@ -2586,12 +2639,8 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
     let weighted_scout = charts.len() >= 48 && k == 1 && initial.is_empty() && env.window_policy.is_none()
         && env.constraints.leader.is_none() && env.constraints.bindings.is_empty()
         && env.constraints.required_members.is_empty();
-    let constraints = &env.constraints;
-    let locked = constraints.leader.filter(|&leader| leader >= 0).is_some_and(|leader| {
-        let members: BTreeSet<_> = constraints.required_members.iter().copied()
-            .chain(constraints.bindings.keys().copied()).chain(std::iter::once(leader as usize)).collect();
-        members.len() == 5 && members.iter().all(|member| constraints.bindings.contains_key(member))
-    }) && shard.is_none() && k == 1;
+    let fixed_pairs = locked_roster(&env.constraints).is_some();
+    let locked = fixed_pairs && shard.is_none() && k == 1;
     if let Some(hit) = sections
         .filter(|plan| locked && plan.opponents.iter().all(Option::is_none) && plan.minimum_window.is_none())
         .and_then(|plan| plan.reference_hit.as_ref())
@@ -2679,7 +2728,7 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
                 deadline: deadline.min(started + 40.0), seeds: Vec::new(), shard: None, floor: f64::NEG_INFINITY }, None, None))?;
             if let Some(hit) = warm.hits.first() {
                 sole_formation = locked && warm.proven
-                    && (!section_reference || locked_just_positions_equivalent(&env, charts, &hit.team));
+                    && locked_just_positions_equivalent(&env, charts, &hit.team);
                 initial.push(hit.team.clone());
             }
         }
@@ -2922,9 +2971,11 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             !resumed && !seeded && !defer_warm_start && current.len() < k,
             weighted_scout && deadline == f64::INFINITY && !env.constraints.no_snaps && env.snaps.len() >= 10,
             cooperative_floor,
+            sections.is_none() && !section_reference && !fixed_pairs,
         );
         objective.k = k;
         objective.section_reference = section_reference;
+        objective.fixed_pairs = fixed_pairs;
         objective.floor = sections.map_or_else(
             || current.get(k - 1).map_or(floor, |hit| hit.key.max(floor)),
             sections::Plan::pruning_floor,
@@ -3192,8 +3243,8 @@ impl Kernel<'_> {
     }
 
     fn nominal_formation_upper(&mut self, team: &Team, power: i32, shapes: Option<[u32; 5]>) -> Result<Option<f64>, String> {
-        let deck = self.deck_of(team);
-        let context = self.context_of(&deck, None, 0);
+        let deck = self.original_deck(team);
+        let context = self.seeded_context_raw(&deck, false)?;
         let slots: Vec<_> = team.members.iter().zip(&team.snaps)
             .map(|(&member, &snap)| self.slot(member, snap).clone()).collect();
         if self.healthy && self.steady_life && power > 0

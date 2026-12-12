@@ -4,7 +4,7 @@ What each request guarantees. For usage, see the [README](../README.md).
 
 ## Search
 
-A completed search has checked every legal team and proves its result. A search stopped early returns its best teams, marked as unproven.
+A proven result covers every legal team in the requested domain. An early stop returns the best teams found so far. For Gekiso, `positionDomain: "physical"` identifies a physical-layout search and `allPositionsProven` reports its proof. When a search finishes using representative physical arrangements, its public result has `positionDomain: "canonical"`, `canonicalComplete: true` and `proven: false`. Its `stopReason` is still `complete`.
 
 Member, snapshot, leader and binding constraints apply to every candidate. An unknown required card or binding leaves no legal team, and manual evaluation rejects unknown snapshots.
 
@@ -133,7 +133,7 @@ For a reference with actual skills, supply both `request` (the owner's members, 
 
 `request.aggregation: "mean"` searches one formation over all `goal.songs`. Score objectives use mean scores, and event objectives average their selected rewards. Equal prepared power tables and skill-program identities share setup and dominance dimensions; every chart keeps its own score coefficients and complete result. Ordinary accuracy searches intersect each song's converter and recovery domains and prune partial domains with the individual song ceilings.
 
-In Arena, `mode: "shared"` searches one leader, member set and snapshot assignment for the equal-weight average over every chart. Only this joint search proves the result; per-song optima are seeds.
+In Arena, `mode: "shared"` searches one leader, member set and snapshot assignment for the equal-weight average over every chart. Fixing the leader and all five member/snapshot pairs still allows the four nonleaders to change physical positions. Such a locked search checks up to 24 arrangements or proves them equivalent. A fixed `evaluateAll` request preserves the supplied member/snapshot order after placing the leader first. Only this joint search proves the result; per-song optima are seeds.
 
 Mean-score envelopes maximize each Snapshot's complete mean contribution before combining slots. Cached means preserve directed rounding and physical Snapshot matching.
 

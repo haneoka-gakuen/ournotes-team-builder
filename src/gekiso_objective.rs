@@ -1052,6 +1052,7 @@ pub struct Kernel<'a> {
     chain_actor_ids: Vec<Option<u32>>,
     chain_choices: HashMap<(i32, [u32; 5], u8), Arc<ChainChoice>>,
     chain_choice_order: VecDeque<(i32, [u32; 5], u8)>,
+    locked_layouts: bool,
     healthy: bool,
     mixed_combo_safe: bool,
     just_grades_fixed: bool,
@@ -1903,6 +1904,7 @@ impl<'a> Kernel<'a> {
             chain_actor_ids: vec![None; members.len() * snaps.len()],
             chain_choices: HashMap::default(),
             chain_choice_order: VecDeque::new(),
+            locked_layouts: false,
             healthy,
             mixed_combo_safe,
             just_grades_fixed,
@@ -4793,13 +4795,23 @@ impl Kernel<'_> {
         }
         Ok(result)
     }
+    fn settled_nominal_context(&mut self, team: &Team) -> Result<Arc<Context>, String> {
+        if self.locked_layouts {
+            // Numerical settlement follows physical slots. Contexts for
+            // estimation can still share the existing normalized deck.
+            let deck = self.original_deck(team);
+            self.seeded_context_raw(&deck, false)
+        } else {
+            let deck = self.deck_of(team);
+            Ok(self.context_of(&deck, None, 0))
+        }
+    }
     fn unsettled_scores(&mut self, team: &Team, power: i32) -> Result<Arc<live::Scores>, String> {
         let key = (team.members.clone(), team.snaps.clone(), power);
         if let Some(scores) = self.unsettled.get(&key) {
             return Ok(Arc::clone(scores));
         }
-        let deck = self.deck_of(team);
-        let ctx = self.context_of(&deck, None, 0);
+        let ctx = self.settled_nominal_context(team)?;
         let slots: Vec<_> = team
             .members
             .iter()
@@ -4984,8 +4996,7 @@ impl Kernel<'_> {
             return self.exact(team, power, settle);
         }
         let upper = self.unsettled_scores(team, power)?;
-        let deck = self.deck_of(team);
-        let ctx = self.context_of(&deck, None, 0);
+        let ctx = self.settled_nominal_context(team)?;
         let slots: Vec<_> = team
             .members
             .iter()
@@ -5009,9 +5020,12 @@ impl Kernel<'_> {
     fn bounded_mean_evaluate(&mut self, team: &Team, power: i32, cutoff: search::Cutoff) -> Result<Option<search::Evaluation>, String> {
         if self.chart.luck || !self.seeds.is_empty() || self.criterion != Criterion::Mean { return Ok(None); }
         let Some(ceilings) = self.max_order_bounds(team, power) else { return Ok(None); };
+        self.bounded_mean_from(team, power, cutoff, &ceilings)
+    }
+    fn bounded_mean_from(&mut self, team: &Team, power: i32, cutoff: search::Cutoff, ceilings: &[f64]) -> Result<Option<search::Evaluation>, String> {
         self.exact_calls += 1;
         let deck = self.original_deck(team);
-        let Some(scores) = gekiso::replay_bounded_mean(self.master, self.chart, &deck, power, &ceilings, cutoff)? else {
+        let Some(scores) = gekiso::replay_bounded_mean(self.master, self.chart, &deck, power, ceilings, cutoff)? else {
             return Ok(Some(search::Evaluation::Pruned(if cutoff.prune_equal { cutoff.key } else { cutoff.key.next_down() })));
         };
         let mut detail = json!({"scores":scores,"baseAndBonus":scores.base_and_bonus,"seeds":1,"comboBonus":if self.chart.setup.missions.iter().any(|m| *m==1 || *m==4) {Some(1+team.members.iter().map(|&i|self.opening_bonuses[i]).sum::<i32>())} else {None}});
@@ -5410,21 +5424,9 @@ impl Kernel<'_> {
             });
         }
         let ctx = if self.seeds.is_empty() {
-            let deck = self.deck_of(team);
-            self.context_of(&deck, None, 0)
+            self.settled_nominal_context(team)?
         } else {
-            let deck = team
-                .members
-                .iter()
-                .zip(&team.snaps)
-                .map(|(&member, &snap)| {
-                    Performer::from_member(
-                        self.master,
-                        &self.members[member],
-                        (snap >= 0).then(|| &self.snaps[snap as usize]),
-                    )
-                })
-                .collect::<Vec<_>>();
+            let deck = self.original_deck(team);
             self.seeded_context_of(&deck)?
         };
         let skills: Vec<_> = team
@@ -8838,6 +8840,7 @@ impl<'k, 'a> Adapter<'k, 'a> {
     }
 }
 impl Objective for Adapter<'_, '_> {
+    fn physical_positions(&self) -> bool { self.kernel.locked_layouts && !self.surrogate && !self.estimate }
     fn filter_member_dominates(&self, better: usize, worse: usize) -> bool { self.kernel.just_window.as_ref().is_none_or(|window| window.member_dominates(better, worse)) }
     fn filter_permutation_invariant(&self) -> bool { self.kernel.just_window.as_ref().is_none_or(crate::just_window::Prepared::permutation_invariant) }
 
@@ -8877,7 +8880,7 @@ impl Objective for Adapter<'_, '_> {
         self.shape_id(member, a) == self.shape_id(member, b)
     }
     fn canonical_leader(&self) -> bool {
-        !self.kernel.chart.luck || self.kernel.seeds.is_empty()
+        !self.physical_positions() && (!self.kernel.chart.luck || self.kernel.seeds.is_empty())
     }
     fn needs_power_cap(&self) -> bool {
         !self.surrogate && !self.estimate
@@ -10584,6 +10587,45 @@ fn best_order(rows: &[[f64; 5]; 5]) -> f64 {
         }
     }
     states[31]
+}
+
+/// An explicitly locked leader, member set and snapshot pairing. Physical
+/// backline order is deliberately left for the scorer to prove.
+pub(crate) fn locked_roster(constraints: &search::Constraints) -> Option<Team> {
+    let leader = usize::try_from(constraints.leader?).ok()?;
+    let selected: BTreeSet<_> = constraints.required_members.iter().copied()
+        .chain(constraints.bindings.keys().copied()).chain(std::iter::once(leader)).collect();
+    if selected.len() != 5 || selected.iter().any(|member| constraints.excluded_members.contains(member)) {
+        return None;
+    }
+    let members: Vec<_> = std::iter::once(leader).chain(selected.into_iter().filter(|&member| member != leader)).collect();
+    let mut used = BTreeSet::new();
+    let mut snaps = Vec::with_capacity(5);
+    for member in &members {
+        let snap = if constraints.no_snaps {
+            if constraints.bindings.get(member).is_some_and(|&bound| bound >= 0) { return None; }
+            -1
+        } else {
+            *constraints.bindings.get(member)?
+        };
+        if snap < -1 || snap >= 0 && (!used.insert(snap as usize) || constraints.excluded_snaps.contains(&(snap as usize))) {
+            return None;
+        }
+        snaps.push(snap);
+    }
+    if !constraints.required_snaps.iter().all(|snap| used.contains(snap)) { return None; }
+    Some(Team { members, snaps })
+}
+
+fn locked_layout_search(env: &Environment<'_>, chart: &Chart) -> bool {
+    let Some(team) = locked_roster(&env.constraints) else { return false; };
+    if env.window_policy.is_some() { return true; }
+    let deck = team.members.iter().zip(&team.snaps).map(|(&member, &snap)| {
+        let member = env.members.get(member)?;
+        let snap = if snap < 0 { None } else { Some(env.snaps.get(snap as usize)?) };
+        Some(Performer::from_member(env.master, member, snap))
+    }).collect::<Option<Vec<_>>>();
+    deck.is_some_and(|deck| !gekiso::locked_just_positions_equivalent(env.master, chart, &deck))
 }
 
 pub struct Environment<'a> {
@@ -12342,6 +12384,7 @@ struct ReplayObjective<'a> {
     snaps: &'a [Snap],
     chart: &'a Chart,
     seeds: &'a [i32],
+    locked_layouts: bool,
     criterion: Criterion,
     bonuses: Vec<i32>,
     bound: Option<crate::rewards::DeterministicBound>,
@@ -12933,6 +12976,7 @@ impl ReplayObjective<'_> {
 
 }
 impl Objective for ReplayObjective<'_> {
+    fn physical_positions(&self) -> bool { self.locked_layouts }
     fn live_floor(&self) -> bool { self.cooperative_floor }
     fn live_floor_exclusive(&self) -> bool { false }
     fn needs_power_cap(&self)->bool { true }
@@ -13808,6 +13852,7 @@ fn search_levels(
     if just_window.as_ref().is_some_and(|window| window.impossible_with(&env.constraints)) {
         return Ok(search::Output { hits: Vec::new(), proven: true, bound: None, stats: search::Stats::default() });
     }
+    let locked_layouts = locked_layout_search(&env, chart);
     if !seed_only && gekiso::uses_full_replay(env.master, chart, &seeds) {
         let bonuses = opening_combo_bonuses(env.master, env.members, &chart.setup.missions);
         let mut constraints = env.constraints.clone();
@@ -13881,6 +13926,7 @@ fn search_levels(
                 member_combo, streaks, available_guards: [0; 5],
                 roster: [usize::MAX; 5], options: Vec::new(), domain: 0 });
         let mut objective = ReplayObjective {
+            locked_layouts,
             master: env.master,
             members: env.members,
             snaps: env.snaps,
@@ -13970,6 +14016,7 @@ fn search_levels(
     let started = (env.now)();
     let generation = env.generation;
     let mut kernel = Kernel::new(env.master, env.members, env.snaps, chart, seeds, criterion);
+    kernel.locked_layouts = locked_layouts;
     kernel.just_window = just_window;
     if let Some(bounds) = shared_bounds {
         kernel.bound_preparation = bounds.preparation.clone();
