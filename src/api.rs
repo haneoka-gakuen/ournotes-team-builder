@@ -2505,18 +2505,7 @@ impl Engine {
                 }
                 output.hits = ordered;
             }
-            let hits:Vec<_>=output.hits.iter().map(|hit|{
-                let d=&hit.detail;let mut value=json!({"song":song,"members":hit.team.members.iter().map(|&i|&cards.members[i].key).collect::<Vec<_>>(),"snaps":hit.team.snaps.iter().map(|&j|if j<0{None}else{Some(&cards.snaps[j as usize].key)}).collect::<Vec<_>>(),"power":hit.power,"slotPowers":hit.slot_powers,"key":hit.key,"event":{"mean":master::number(&d["mean"],0.0)/exchange.map(|(_,d)|d).unwrap_or(1.0),"bonusPercent":master::number(&d["bonus"],0.0)/100.0,"challengePoints":master::number(&d["challengePoints"],0.0),"directMean":d["directMean"],"otherMean":d["otherMean"],"rankPayouts":d["rankPayouts"],"perPlayMin":master::number(&d["directMin"],master::rows(&d["perOrder"]).into_iter().map(|v|master::number(v,0.0)).reduce(f64::min).unwrap_or_else(||master::number(&d["mean"],0.0))),"perPlayMax":master::number(&d["directMax"],master::rows(&d["perOrder"]).into_iter().map(|v|master::number(v,0.0)).reduce(f64::max).unwrap_or_else(||master::number(&d["mean"],0.0)))}});
-                if pt {value["event"]["rewardSum"]=d["rewardSum"].clone();value["event"]["comparisonSum"]=d["comparisonSum"].clone();value["event"]["orders"]=json!(120);value["event"]["directMean"]=json!(master::number(&d["rewardSum"],0.0)/120.0);value["event"]["convertedMean"]=json!(exchange.map(|(n,den)|master::number(&d["challengePoints"],0.0)*n/den).unwrap_or(0.0));}
-                if d["pendingScores"] == true {
-                    value["score"] = Value::Null;
-                    value["pendingScores"] = json!(true);
-                    value["event"]["rankCertificate"] = d["rankCertificate"].clone();
-                }
-                if let Some(chart)=chart.filter(|_|!d["scores"].is_null()){
-                    let scores=&d["scores"];let values:Vec<_>=master::rows(&scores["scores"]).iter().map(|v|master::number(v,0.0)).collect();let mut sorted=values.clone();sorted.sort_by(f64::total_cmp);let mut ranks=BTreeMap::<i32,i32>::new();for &v in &values{*ranks.entry(chart::score_rank(chart,v)).or_default()+=1;}let keys=|order:usize|live::orders()[order].map(|slot|cards.members[hit.team.members[slot]].key.clone());value["score"]=json!({"mean":scores["mean"],"min":scores["min"],"max":scores["max"],"median":(sorted[59]+sorted[60])/2.0,"orders":values,"bestOrder":keys(master::int(&scores["maxOrder"]) as usize),"worstOrder":keys(master::int(&scores["minOrder"]) as usize),"ranks":ranks});
-                }crate::reward_plan::decorate(&mut value, d);value
-            }).collect();
+            let hits: Vec<_> = output.hits.iter().map(|hit| ordinary_event_hit(hit, &song, &cards, chart, pt, exchange)).collect();
             overall.extend(hits.iter().cloned());
             let mut part = json!({"song":song,"hits":hits,"proven":output.proven,"bound":output.bound,"stats":output.stats});
             if let Some(phase) = phase {
@@ -2948,7 +2937,9 @@ impl Engine {
                 "power" | "potential" => self.search_power(&single, started, now)?,
                 "score" => self.search_score(&single, started, now)?,
                 "event" => {
-                    if single["goal"]["gekiso"].is_null() {
+                    if self.uses_combined_event_song(&single) {
+                        self.run_combined(&json!({"request":single}), started, now, true)?
+                    } else if single["goal"]["gekiso"].is_null() {
                         self.search_event_validated(&single, started, now, skip_rank)?
                     } else {
                         self.search_rewards_validated(&single, started, now)?
@@ -3871,6 +3862,77 @@ impl Engine {
         Ok(response(output, &mut objective))
     }
 }
+fn ordinary_event_hit(
+    hit: &crate::search::Hit, song: &Value, cards: &power::BoxCards,
+    chart: Option<&Chart>, strict_points: bool, exchange: Option<(f64, f64)>,
+) -> Value {
+    let detail = &hit.detail;
+    let mean = master::number(&detail["mean"], 0.0);
+    let direct_limit = |field: &str, combine: fn(f64, f64) -> f64| {
+        detail[field].as_f64().unwrap_or_else(|| {
+            master::rows(&detail["perOrder"]).into_iter().map(|v| master::number(v, 0.0))
+                .reduce(combine).unwrap_or(mean)
+        })
+    };
+    let mut value = json!({
+        "song": song,
+        "members": hit.team.members.iter().map(|&i| &cards.members[i].key).collect::<Vec<_>>(),
+        "snaps": hit.team.snaps.iter().map(|&i| (i >= 0).then(|| &cards.snaps[i as usize].key)).collect::<Vec<_>>(),
+        "power": hit.power, "slotPowers": hit.slot_powers, "key": hit.key,
+        "event": {
+            "mean": mean / exchange.map_or(1.0, |(_, denominator)| denominator),
+            "bonusPercent": master::number(&detail["bonus"], 0.0) / 100.0,
+            "challengePoints": master::number(&detail["challengePoints"], 0.0),
+            "directMean": detail["directMean"], "otherMean": detail["otherMean"],
+            "rankPayouts": detail["rankPayouts"],
+            "perPlayMin": direct_limit("directMin", f64::min), "perPlayMax": direct_limit("directMax", f64::max),
+        }
+    });
+    if strict_points {
+        let event = &mut value["event"];
+        event["rewardSum"] = detail["rewardSum"].clone();
+        event["comparisonSum"] = detail["comparisonSum"].clone();
+        event["orders"] = json!(120);
+        event["directMean"] = json!(master::number(&detail["rewardSum"], 0.0) / 120.0);
+        event["convertedMean"] = json!(exchange.map_or(0.0, |(n, d)| master::number(&detail["challengePoints"], 0.0) * n / d));
+    }
+    if detail["pendingScores"] == true {
+        value["score"] = Value::Null;
+        value["pendingScores"] = json!(true);
+        value["event"]["rankCertificate"] = detail["rankCertificate"].clone();
+    }
+    if let Some(chart) = chart.filter(|_| !detail["scores"].is_null()) {
+        value["score"] = live_score_json(hit, chart, &cards.members, false, false);
+    }
+    crate::reward_plan::decorate(&mut value, detail);
+    value
+}
+
+fn live_score_json(
+    hit: &crate::search::Hit, chart: &Chart, members: &[power::Member], battle: bool, rounded: bool,
+) -> Value {
+    let scores = &hit.detail["scores"];
+    let values: Vec<_> = master::rows(&scores["scores"])
+        .into_iter()
+        .map(|v| master::number(v, 0.0))
+        .collect();
+    let mut sorted = values.clone();
+    sorted.sort_by(f64::total_cmp);
+    let mut ranks = BTreeMap::<i32, i32>::new();
+    for &v in &values {
+        let rank = if battle {
+            chart::battle_rank(chart, v)
+        } else {
+            chart::score_rank(chart, v)
+        };
+        *ranks.entry(rank).or_default() += 1;
+    }
+    let keys = |order: usize| {
+        live::orders()[order].map(|slot| members[hit.team.members[slot]].key.clone())
+    };
+    json!({"mean":scores["mean"],"min":scores["min"],"max":scores["max"],"median":(sorted[59]+sorted[60])/2.0,"orders":if rounded {values.iter().map(|v|crate::num::round(*v)).collect::<Vec<_>>()} else {values},"bestOrder":keys(master::int(&scores["maxOrder"]) as usize),"worstOrder":keys(master::int(&scores["minOrder"]) as usize),"ranks":ranks})
+}
+
 fn hit_json(
     hit: &crate::search::Hit,
     song: &Value,
@@ -3882,26 +3944,7 @@ fn hit_json(
     let mut value = json!({"song":song,"members":hit.team.members.iter().map(|&i|&members[i].key).collect::<Vec<_>>(),"snaps":hit.team.snaps.iter().map(|&j|if j<0{None}else{Some(&snaps[j as usize].key)}).collect::<Vec<_>>(),"power":hit.power,"slotPowers":hit.slot_powers,"key":hit.key,"score":null,"skipScore":null,"event":null,"potential":null});
     if hit.detail["justWindow"].is_object() { value["justWindow"] = hit.detail["justWindow"].clone(); }
     if let Some(chart) = chart.filter(|_| !hit.detail["scores"].is_null()) {
-        let scores = &hit.detail["scores"];
-        let values: Vec<_> = master::rows(&scores["scores"])
-            .into_iter()
-            .map(|v| master::number(v, 0.0))
-            .collect();
-        let mut sorted = values.clone();
-        sorted.sort_by(f64::total_cmp);
-        let mut ranks = BTreeMap::<i32, i32>::new();
-        for &v in &values {
-            let rank = if battle {
-                chart::battle_rank(chart, v)
-            } else {
-                chart::score_rank(chart, v)
-            };
-            *ranks.entry(rank).or_default() += 1;
-        }
-        let keys = |order: usize| {
-            live::orders()[order].map(|slot| members[hit.team.members[slot]].key.clone())
-        };
-        value["score"] = json!({"mean":scores["mean"],"min":scores["min"],"max":scores["max"],"median":(sorted[59]+sorted[60])/2.0,"orders":values.iter().map(|v|crate::num::round(*v)).collect::<Vec<_>>(),"bestOrder":keys(master::int(&scores["maxOrder"]) as usize),"worstOrder":keys(master::int(&scores["minOrder"]) as usize),"ranks":ranks});
+        value["score"] = live_score_json(hit, chart, members, battle, true);
     }
     value
 }

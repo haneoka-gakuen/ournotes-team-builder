@@ -1480,11 +1480,34 @@ impl Combined<'_> {
 }
 
 impl Engine {
+    pub(super) fn uses_combined_event_song(&self, request: &Value) -> bool {
+        let goal = &request["goal"];
+        let plain_live = goal["route"] == "live" && goal["gekiso"].is_null()
+            && goal["rewardPlan"].is_null() && goal["weights"].is_null()
+            && goal["challengeEventId"].is_null() && goal["measure"] != "challenge-points"
+            && (goal["ranking"].is_null() || goal["ranking"] == "primary");
+        let direct_search = ["rewardPhase", "cutoff", "rewardCutoff", "rewardIncumbent"].iter()
+            .all(|field| request[field].is_null()) && request["cooperativeFloor"] != true
+            && request["rewardLexicographic"] != true;
+        let valid_exchange = goal["cpExchange"].is_null() || goal["cpExchange"].is_object()
+            && master::number(&goal["cpExchange"]["denominator"], 1.0) > 0.0;
+        plain_live && direct_search && valid_exchange && ["miss", "bad", "good", "great", "missEvery"]
+            .iter().any(|field| master::number(&goal["play"][field], 0.0) > 0.0)
+    }
     pub(super) fn run_shared(
         &mut self,
         input: &Value,
         started: f64,
         now: &dyn Fn() -> f64,
+    ) -> Result<Value, String> {
+        self.run_combined(input, started, now, false)
+    }
+    pub(super) fn run_combined(
+        &mut self,
+        input: &Value,
+        started: f64,
+        now: &dyn Fn() -> f64,
+        single: bool,
     ) -> Result<Value, String> {
         let request = &input["request"];
         let goal = &request["goal"];
@@ -1525,8 +1548,9 @@ impl Engine {
         }
         let cards = search_box(&self.master, request)?;
         crate::progress::keys(&cards.members, &cards.snaps);
+        let result_song = if single { &songs[0] } else { &Value::Null };
         if input["reportRankChecks"] == true {
-            crate::progress::song(&Value::Null);
+            crate::progress::song(result_song);
             crate::progress::report_rank_checks(true);
         }
         let player = power::player_state(&self.master, &request["player"]);
@@ -1828,7 +1852,7 @@ impl Engine {
         } else {
             None
         };
-        let prune_chart_replay = event && !battle && route_kind == RouteKind::Live && songs.len() > 1
+        let prune_chart_replay = event && !battle && route_kind == RouteKind::Live && (single || songs.len() > 1)
             && plan.as_ref().is_none_or(|plan| {
                 plan.criterion == crate::reward_plan::Aggregation::Mean
                     && matches!(plan.levels[0].as_slice(), [term] if term.metric == Metric::Points)
@@ -1928,10 +1952,19 @@ impl Engine {
                 .as_f64()
                 .map_or(f64::INFINITY, |v| started + v)
         });
+        let format_hit = |h: &search::Hit| {
+            if single {
+                let detail = &h.detail["songs"][0]["detail"];
+                let inner = search::Hit { detail: detail.clone(), ..h.clone() };
+                let exchange = goal["cpExchange"].is_object().then(|| (
+                    master::number(&goal["cpExchange"]["numerator"], 0.0),
+                    master::number(&goal["cpExchange"]["denominator"], 1.0),
+                ));
+                ordinary_event_hit(&inner, result_song, &cards, Some(&charts[0]), goal["ranking"] == "pt-only", exchange)
+            } else { shared_hit(h, &songs, &charts, &cards.members, &cards.snaps, battle, event, goal) }
+        };
         let mut publish = |hits: &[search::Hit]| {
-            crate::progress::emit_document(
-                &json!({"song":null,"hits":hits.iter().map(|h|shared_hit(h,&songs,&charts,&cards.members,&cards.snaps,battle,event,goal)).collect::<Vec<_>>()}),
-            )
+            crate::progress::emit_document(&json!({"song":result_song,"hits":hits.iter().map(&format_hit).collect::<Vec<_>>()}))
         };
         let output = search::search_current(search::Input {
             master: &self.master,
@@ -1944,7 +1977,7 @@ impl Engine {
             k,
             deadline,
             now,
-            seeds: seed_teams(request, &Value::Null, &cards.members, &cards.snaps),
+            seeds: seed_teams(request, result_song, &cards.members, &cards.snaps),
             shard: request["shard"].is_object().then(|| {
                 (
                     master::int(&request["shard"]["index"]) as usize,
@@ -1962,29 +1995,14 @@ impl Engine {
             progress: None,
         })?;
         crate::progress::flush_rank_checks();
-        let hits: Vec<_> = output
-            .hits
-            .iter()
-            .map(|h| {
-                shared_hit(
-                    h,
-                    &songs,
-                    &charts,
-                    &cards.members,
-                    &cards.snaps,
-                    battle,
-                    event,
-                    goal,
-                )
-            })
-            .collect();
+        let hits: Vec<_> = output.hits.iter().map(format_hit).collect();
         let mut stats = json!(output.stats);
         if combined.prune_chart_replay {
             stats["songEvaluations"] = json!(combined.song_evaluations);
             stats["skippedSongEvaluations"] = json!(combined.skipped_song_evaluations);
         }
         Ok(
-            json!({"results":[{"song":null,"hits":hits,"proven":output.proven,"bound":output.bound,"stats":stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,"stopReason":if output.proven {"complete"} else if now()>=deadline {"budget"} else {"cancelled"}}),
+            json!({"results":[{"song":result_song,"hits":hits,"proven":output.proven,"bound":output.bound,"stats":stats}],"overall":hits,"unknownCards":cards.unknown,"cachedCharts":self.cached_chart_keys(),"elapsedMs":now()-started,"stopReason":if output.proven {"complete"} else if now()>=deadline {"budget"} else {"cancelled"}}),
         )
     }
 }
