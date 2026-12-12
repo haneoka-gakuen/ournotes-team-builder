@@ -187,6 +187,7 @@ pub(crate) struct Plan {
     pub reuse: RefCell<Option<Reuse>>,
     pub incumbents: RefCell<Vec<Hit>>,
     pub full_master: Master,
+    pub rank_percentages: Vec<Vec<i32>>,
     pub references: Vec<Summary>,
     pub opponents: Vec<Option<OpponentSamples>>,
     pub seeds: Vec<i32>,

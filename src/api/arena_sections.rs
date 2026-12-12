@@ -711,6 +711,7 @@ impl Engine {
                 reuse: RefCell::new(None),
                 incumbents: RefCell::new(Vec::new()),
                 full_master: scoped.master.clone(),
+                rank_percentages: charts.iter().map(|chart| chart.range_percent.clone()).collect(),
                 reference_base_mean: cache.references.iter().map(|row| row.base_mean).sum::<f64>() / cache.references.len() as f64,
                 references: cache.references.clone(),
                 opponents: cache.targets.clone(),

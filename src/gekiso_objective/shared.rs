@@ -2947,7 +2947,14 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
         }
         return Ok(search::Output { hits: ranked(&hits, k), proven: false, bound: None, stats: search::Stats { elapsed_ms: (env.now)()-started, ..Default::default() } });
     }
-    let section_charts = sections.map(|_| charts.iter().map(|chart| chart.converted_judgements(&chart.judgements).unwrap()).collect::<Vec<_>>());
+    // Search bounds use zero awards. The order replay must split the actual
+    // per-order awards back out before testing the base-score requirement.
+    let section_charts = sections.map(|plan| charts.iter().zip(&plan.rank_percentages)
+        .map(|(chart, percentages)| {
+            let mut replay = chart.converted_judgements(&chart.judgements).unwrap();
+            replay.range_percent.clone_from(percentages);
+            replay
+        }).collect::<Vec<_>>());
     let mut windows = Vec::with_capacity(charts.len());
     for chart in charts.iter() {
         let window = env.window_policy.map(|minimum| crate::just_window::Prepared::new(env.master, chart, env.members, env.snaps, minimum, &seeds)).transpose()?;
