@@ -10,6 +10,40 @@ pub struct Limits {
     pub masks: Vec<Vec<u8>>,
     pub bounds: Vec<(u8, u8, u8)>,
 }
+const NO_WITNESS: i32 = i32::MIN;
+
+pub(crate) struct Domain {
+    bounds: Vec<RoleWitnesses>,
+}
+
+struct RoleWitnesses {
+    bit: u8,
+    minimum: u8,
+    maximum: u8,
+    choices: [[[i32; 5]; 2]; 5],
+}
+
+impl Domain {
+    pub(crate) fn feasible(&self, limits: &Limits, members: &[usize], assigned: &[i32]) -> bool {
+        self.bounds.iter().all(|role| {
+            let fixed = members.iter().zip(assigned)
+                .filter(|&(member, snap)| limits.mask(*member, *snap) & role.bit != 0).count();
+            let mut low = fixed;
+            let mut high = fixed;
+            let available = |row: &[i32; 5]| row.iter().take_while(|&&snap| snap != NO_WITNESS)
+                .any(|&snap| snap < 0 || !assigned.contains(&snap));
+            for choices in &role.choices[assigned.len()..] {
+                let present = available(&choices[1]);
+                let absent = available(&choices[0]);
+                if !present && !absent { return false; }
+                low += usize::from(!absent);
+                high += usize::from(present);
+            }
+            low <= role.maximum as usize && high >= role.minimum as usize
+        })
+    }
+}
+
 fn possible(master: &Master, group: i32, actor: &Performer) -> bool {
     group == 0
         || master.condition_sets.get(&group).is_some_and(|sets| {
@@ -147,6 +181,27 @@ impl Limits {
             snap as usize
         }]
     }
+    pub(crate) fn prepare_domain(&self, members: &[usize], options: &[Vec<i32>]) -> Domain {
+        let bounds = self.bounds.iter().map(|&(bit, minimum, maximum)| {
+            let choices = std::array::from_fn(|slot| {
+                let mut witnesses = [[NO_WITNESS; 5]; 2];
+                let mut count = [0; 2];
+                for &snap in &options[slot] {
+                    let kind = usize::from(self.mask(members[slot], snap) & bit != 0);
+                    if count[kind] < 5 && !witnesses[kind][..count[kind]].contains(&snap) {
+                        witnesses[kind][count[kind]] = snap;
+                        count[kind] += 1;
+                    }
+                    if count == [5; 2] { break; }
+                }
+                // The assigned prefix occupies at most four other snapshots.
+                witnesses
+            });
+            RoleWitnesses { bit, minimum, maximum, choices }
+        }).collect();
+        Domain { bounds }
+    }
+
     pub fn feasible(
         &self,
         members: &[usize],

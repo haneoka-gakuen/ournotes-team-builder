@@ -4863,6 +4863,7 @@ impl Kernel<'_> {
             }
         }
         let scores = gekiso::ReplayedScores {
+            base_and_bonus: None,
             scores: live::summarize(power, rows.iter().map(|row| row.unwrap().0).collect()),
             range_scores: std::array::from_fn(|range| {
                 rows.iter().map(|row| row.unwrap().1[range]).sum::<f64>() / 120.0
@@ -5012,7 +5013,7 @@ impl Kernel<'_> {
         let Some(scores) = gekiso::replay_bounded_mean(self.master, self.chart, &deck, power, &ceilings, cutoff)? else {
             return Ok(Some(search::Evaluation::Pruned(if cutoff.prune_equal { cutoff.key } else { cutoff.key.next_down() })));
         };
-        let mut detail = json!({"scores":scores,"seeds":1,"comboBonus":if self.chart.setup.missions.iter().any(|m| *m==1 || *m==4) {Some(1+team.members.iter().map(|&i|self.opening_bonuses[i]).sum::<i32>())} else {None}});
+        let mut detail = json!({"scores":scores,"baseAndBonus":scores.base_and_bonus,"seeds":1,"comboBonus":if self.chart.setup.missions.iter().any(|m| *m==1 || *m==4) {Some(1+team.members.iter().map(|&i|self.opening_bonuses[i]).sum::<i32>())} else {None}});
         self.decorate_window(team, power, &mut detail)?;
         Ok(Some(search::Evaluation::Exact(Exact { key: scores.scores.mean, detail })))
     }
@@ -5404,7 +5405,7 @@ impl Kernel<'_> {
             let scores = gekiso::replay_orders(self.master, self.chart, &deck, &self.seeds, power)?;
             return Ok(Exact {
                 key: self.criterion.key(&scores.scores),
-                detail: json!({"scores":scores,"seeds":self.seeds.len().max(1),"comboBonus":if self.chart.setup.missions.iter().any(|m| *m==1 || *m==4) {Some(1+team.members.iter().map(|&i|self.opening_bonuses[i]).sum::<i32>())} else {None}}),
+                detail: json!({"scores":scores,"baseAndBonus":scores.base_and_bonus,"seeds":self.seeds.len().max(1),"comboBonus":if self.chart.setup.missions.iter().any(|m| *m==1 || *m==4) {Some(1+team.members.iter().map(|&i|self.opening_bonuses[i]).sum::<i32>())} else {None}}),
             });
         }
         let ctx = if self.seeds.is_empty() {
@@ -7053,28 +7054,19 @@ impl<'k, 'a> Adapter<'k, 'a> {
         from: usize,
         limit: f64,
         mut upper: f64,
+        price_joint: bool,
     ) -> f64 {
-        if from < 5 && upper > limit {
+        if price_joint && from < 5 && upper > limit {
             if let Some(joint) = self.shared_joint_upper(members, assigned, from, t, limit) {
                 upper = upper.min(joint);
             }
         }
         if from < 5 && upper > limit {
             let bound = self.deterministic.as_mut().unwrap();
-            if let Some(partitions) =
-                bound.converter_partitions(members, assigned, from, self.base_power, t.power)
-            {
-                let mut partition_upper = f64::NEG_INFINITY;
-                for part in partitions {
-                    partition_upper = partition_upper
-                        .max(bound.partition_score(&part, self.kernel.criterion));
-                    if partition_upper > limit {
-                        break;
-                    }
-                }
-                if partition_upper <= limit {
-                    return partition_upper;
-                }
+            if let Some(partition_upper) = bound.converter_exclusion(
+                members, &assigned[..from], self.base_power, t.power, self.kernel.criterion, limit,
+            ) {
+                return partition_upper;
             }
         }
         if upper > limit {
@@ -7100,7 +7092,7 @@ impl<'k, 'a> Adapter<'k, 'a> {
 
     fn shared_joint_upper(&mut self, members: &[usize], assigned: &[i32], from: usize, totals: Totals, cutoff: f64) -> Option<f64> {
         let bound = self.deterministic.as_mut()?;
-        if self.defer_assignment_prices && !bound.ensure_assignment_prices(members, self.kernel.criterion == Criterion::Mean && !self.kernel.seeds.is_empty() && self.kernel.chart.setup.missions == [2, 2, 2]) { return None; }
+        if self.defer_assignment_prices && !bound.ensure_assignment_prices(members, self.kernel.criterion == Criterion::Mean) { return None; }
         Some(bound.joint_score_ceiling(members, assigned, from, self.base_power, (totals, cutoff), self.kernel.criterion))
     }
     fn roster_upper(&mut self, members: &[usize], from: usize, limit: f64) -> Option<f64> {
@@ -9276,7 +9268,7 @@ impl Objective for Adapter<'_, '_> {
             bound.score_ceiling(members, assigned, from, t.power, self.kernel.criterion)
         });
         if let Some(upper) = deterministic {
-            return Some(self.refine_deterministic_order_bound(members, t, assigned, from, _limit, upper));
+            return Some(self.refine_deterministic_order_bound(members, t, assigned, from, _limit, upper, true));
         }
         if self.preserve_snap_options() {
             return None;
@@ -13701,6 +13693,38 @@ fn level_order(env: &Environment<'_>, bonuses: &[i32], levels: &[i32]) -> Vec<i3
 pub fn search(input: Input<'_>) -> Result<search::Output, String> {
     search_levels(input, None, &[], None)
 }
+struct ReplayCeilingInputs {
+    combo_budget: usize,
+    combo: Vec<f64>,
+    streaks: Option<ReplayStreaks>,
+    opening_grades: Option<Vec<usize>>,
+    limits: ReplayLimits,
+    relaxed: Master,
+}
+
+fn replay_breaks_are_damaging(master: &Master, chart: &Chart) -> bool {
+    [1usize, 2].into_iter().all(|grade| {
+        chart.judge_frac[grade] == 0.0
+            && [3usize, 4, 5, 6].into_iter().all(|to| master.live.damage[grade] > master.live.damage[to])
+    })
+}
+
+fn replay_ceiling_inputs(master: &Master, chart: &Chart, members: &[Member], snaps: &[Snap]) -> ReplayCeilingInputs {
+    let combo_budget = replay_combo_budget(master, chart, members, snaps);
+    let opening = (combo_budget > 0).then(|| opening_conversion(master, chart, members, snaps)).flatten();
+    let opening_grades = opening.as_ref().map(|opening| {
+        chart.notes.iter().zip(&chart.judgements).map(|(note, &raw)| {
+            if opening.notes.contains(&note.id) { opening.grade } else { raw }
+        }).collect()
+    });
+    let remaining = if opening.is_some() { 0 } else { combo_budget };
+    let streaks = replay_combo_streaks(master, chart, members, snaps, opening.as_ref(), remaining);
+    let combo = replay_combo_ceiling(master, chart, remaining, opening.as_ref());
+    let limits = replay_limits(master, chart, members, snaps);
+    let relaxed = relaxed_replay_master(master, limits.dead_before_live);
+    ReplayCeilingInputs { combo_budget, combo, streaks, opening_grades, limits, relaxed }
+}
+
 pub(crate) fn search_scored(input: Input<'_>, scores: &[Hit]) -> Result<search::Output, String> {
     search_levels(input, None, scores, None)
 }
@@ -13748,24 +13772,11 @@ fn search_levels(
                 maximum,
             });
         }
-        let combo_budget = replay_combo_budget(env.master, chart, env.members, env.snaps);
-        let opening = (combo_budget > 0).then(|| opening_conversion(env.master, chart, env.members, env.snaps)).flatten();
-        let opening_grades = opening.as_ref().map(|opening| {
-            chart.notes.iter().zip(&chart.judgements).map(|(note, &raw)| {
-                if opening.notes.contains(&note.id) { opening.grade } else { raw }
-            }).collect::<Vec<_>>()
-        });
-        let remaining = if opening.is_some() { 0 } else { combo_budget };
-        let streaks = replay_combo_streaks(env.master, chart, env.members, env.snaps, opening.as_ref(), remaining);
-        let combo = replay_combo_ceiling(env.master, chart, remaining, opening.as_ref());
-        let limits = replay_limits(env.master, chart, env.members, env.snaps);
-        let breaks_are_damaging = [1usize, 2].into_iter().all(|grade| {
-            chart.judge_frac[grade] == 0.0
-                && [3usize, 4, 5, 6].into_iter().all(|to| env.master.live.damage[grade] > env.master.live.damage[to])
-        });
+        let ReplayCeilingInputs { combo_budget, combo, streaks, opening_grades, limits, relaxed } =
+            replay_ceiling_inputs(env.master, chart, env.members, env.snaps);
+        let breaks_are_damaging = replay_breaks_are_damaging(env.master, chart);
         let plain_combo = (limits.health.is_some() && breaks_are_damaging && combo_budget > 0)
             .then(|| replay_combo_ceiling(env.master, chart, 0, None));
-        let relaxed = relaxed_replay_master(env.master, limits.dead_before_live);
         let mut ranked_model = env.master.clone();
         ranked_model.live_skills = Arc::clone(&relaxed.live_skills);
         let mut unpenalized = Vec::new();

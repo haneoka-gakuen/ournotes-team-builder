@@ -14,6 +14,7 @@ pub(super) struct Cache {
     key: Value,
     sources: Vec<Source>,
     baseline: Option<Value>,
+    reference_scores: Vec<Value>,
     baseline_proof: gekiso_objective::SharedProof,
     section_proof: gekiso_objective::SharedProof,
     references: Vec<Summary>,
@@ -406,7 +407,7 @@ impl Engine {
         if !active() {
             return Ok(None);
         }
-        let scored = self.run_prepared_arena(&sample, songs, &mut prepared, started, now, None)?;
+        let scored = self.run_prepared_arena(&sample, songs, &mut prepared, started, now, None, None)?;
         Ok((generation == crate::cancellation_generation())
             .then(|| scored["overall"].as_array().and_then(|hits| hits.first()).cloned())
             .flatten())
@@ -502,6 +503,7 @@ impl Engine {
                     key,
                     sources: sources.clone(),
                     baseline: None,
+                    reference_scores: Vec::new(),
                     baseline_proof: Default::default(),
                     section_proof: Default::default(),
                     references: Vec::new(),
@@ -597,6 +599,7 @@ impl Engine {
                 let value = crate::progress::section_reference(|| {
                     scoped.run_prepared_arena(
                         &scoped_input, &songs, prepared, started, now, Some(&mut cache.baseline_proof),
+                        Some(&mut cache.reference_scores),
                     )
                 })?;
                 if value["stopReason"] == "complete" {
@@ -657,7 +660,14 @@ impl Engine {
                 let sampled = if shared && deadline.is_infinite() && replay_deadline.is_infinite()
                     && !versus && trace.is_none() && cache.reference_samples.is_empty()
                 {
-                    match Summary::sampled_reference(&scoped.master, chart, &deck, &seeds, power) {
+                    let reused = if !random {
+                        cache.reference_scores.get(index).map_or(Ok(None), |known| {
+                            Summary::deterministic_reference(&scoped.master, chart, &deck, power, known)
+                        })
+                    } else {
+                        Summary::sampled_reference(&scoped.master, chart, &deck, &seeds, power)
+                    };
+                    match reused {
                         Err(error) if error == "cancelled" => {
                             return Ok(pending_reference(baseline, now() - started));
                         }
@@ -862,6 +872,7 @@ impl Engine {
                 cache.section_proof = Default::default();
                 cache.prepared = None;
                 cache.references.clear();
+                cache.reference_scores.clear();
                 cache.targets.clear();
                 cache.parts.clear();
                 cache.traces.clear();

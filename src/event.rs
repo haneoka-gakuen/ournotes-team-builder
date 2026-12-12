@@ -1406,13 +1406,16 @@ impl EventObjective {
     fn rank(&self, score: f64) -> i32 {
         chart::score_rank(self.chart.as_ref().unwrap(), score)
     }
-    pub(crate) fn replay_point_sum(&mut self, team: &Team, power: i32) -> Result<Option<(i64, usize)>, String> {
+    fn replay_reward_scores(&mut self, team: &Team, power: i32) -> Result<Option<std::sync::Arc<crate::live::Scores>>, String> {
         let Some(core) = &mut self.core else { return Ok(None); };
         let scores = core.evaluate(team, power)?;
+        Ok((scores.scores.len() == crate::live::orders().len()
+            && scores.min.is_finite() && scores.max.is_finite()).then_some(scores))
+    }
+
+    pub(crate) fn replay_point_sum(&mut self, team: &Team, power: i32) -> Result<Option<(i64, usize)>, String> {
+        let Some(scores) = self.replay_reward_scores(team, power)? else { return Ok(None); };
         let count = scores.scores.len();
-        if count != crate::live::orders().len() || !scores.min.is_finite() || !scores.max.is_finite() {
-            return Ok(None);
-        }
         let bonus = self.team_bonus(team);
         let rank = self.rank(scores.min);
         let points = |rank| self.route.points(bonus, rank) as i64;
@@ -1909,6 +1912,21 @@ impl Objective for EventObjective {
             .fold(f64::INFINITY, f64::min);
         (low, self.mean_bound(t.bonus, other, score))
     }
+    fn event_primary_upper(&mut self, team: &Team, power: i32) -> Result<Option<f64>, String> {
+        if self.tie != 0.0 || self.certify_rank { return Ok(None); }
+        let Some(scores) = self.replay_reward_scores(team, power)? else { return Ok(None); };
+        let bonus = self.team_bonus(team);
+        let rank = self.rank(scores.min);
+        if rank == self.rank(scores.max) {
+            return Ok(Some(self.value(bonus, rank).next_up()));
+        }
+        // Use the same order accumulator as exact settlement without
+        // serializing score and payout details for a rejected formation.
+        let upper = scores.scores.iter().map(|&score| self.value(bonus, self.rank(score)))
+            .fold(0.0_f64, |sum, value| (sum + value).next_up());
+        Ok(Some((upper / scores.scores.len() as f64).next_up()))
+    }
+
     fn exact(&mut self, team: &Team, power: f64, _slots: &[f64]) -> Result<Exact, String> {
         let bonus = self.team_bonus(team);
         let other = self.other_bonus(team);

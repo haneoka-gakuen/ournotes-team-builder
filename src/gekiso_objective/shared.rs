@@ -49,6 +49,7 @@ struct ReplayProgress {
 
 struct SongObjective<'k, 'a> {
     adapter: Adapter<'k, 'a>,
+    replay_bound: Option<crate::rewards::DeterministicBound>,
     music: &'a Music,
     bases: Arc<Vec<power::SlotBase>>,
     snap_power: Arc<Vec<f64>>,
@@ -405,7 +406,7 @@ struct AffineMean {
 impl AffineMean {
     fn song_terms(song: &SongObjective<'_, '_>) -> Option<(f64, f64, f64)> {
         let converted = song.adapter.kernel.chart.full.converted as f64;
-        let (base, scale, residual) = if let Some(bound) = &song.adapter.deterministic {
+        let (base, scale, residual) = if let Some(bound) = song.adapter.deterministic.as_ref().or(song.replay_bound.as_ref()) {
             (bound.base, (1.0 / converted).next_up(), 0.0)
         } else if let Some(coefficient) = song.adapter.coarse_coefficient {
             (coefficient, 1.0, 0.0)
@@ -508,7 +509,21 @@ impl<'k, 'a> Combined<'k, 'a> {
                     let cap = caps.into_iter().take(5).fold(0.0_f64, |sum, value| (sum + value).next_up());
                     (next, cap)
                 });
-                let weights = if let Some(bound) = &adapter.deterministic {
+                let replay_bound = if adapter.deterministic.is_none() && !crate::clock::preparation_expired()
+                    && !adapter.kernel.chart.luck
+                    && (adapter.kernel.chart.accuracy.great > 0.0 || adapter.kernel.chart.accuracy.miss_every > 0)
+                {
+                    let kernel = &adapter.kernel;
+                    let inputs = replay_ceiling_inputs(master, kernel.chart, members, snaps);
+                    let streak_cap = inputs.streaks.as_ref().map(|streaks| streaks.envelope(streaks.by_limit.len() - 1));
+                    replay_bound(
+                        master, &inputs.relaxed, kernel.chart, members, snaps, &inputs.combo,
+                        inputs.limits.dead_after, inputs.opening_grades.as_deref(), &mut None, None, streak_cap,
+                    ).ok().flatten()
+                } else { None };
+                let mut replay_bound = replay_bound;
+                if let Some(bound) = &mut replay_bound { bound.snapshot_power(Arc::clone(&snap_power)); }
+                let weights = if let Some(bound) = adapter.deterministic.as_ref().or(replay_bound.as_ref()) {
                     bound.mean_weights()
                 } else {
                     (0..members.len()).flat_map(|m| (0..width).map(move |j| (m, j))).map(|(m, j)| {
@@ -525,6 +540,7 @@ impl<'k, 'a> Combined<'k, 'a> {
                 adapter.prepare_dominance(power_cap);
                 SongObjective {
                     adapter,
+                    replay_bound,
                     music,
                     bases,
                     snap_power,
@@ -1211,19 +1227,11 @@ impl<'k, 'a> Combined<'k, 'a> {
     }
 
     fn best_offers(options: &[i32], value: impl Fn(i32) -> f64) -> Vec<(i32, f64)> {
-        let mut offers: Vec<_> = options.iter().map(|&snap| (snap, value(snap))).collect();
-        if offers.len() > 5 {
-            offers.select_nth_unstable_by(4, |a, b| b.1.total_cmp(&a.1));
-            offers.truncate(5);
-        }
-        // A prefix uses at most four snapshots while any slot is still open.
-        offers.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        offers
+        crate::assignment::snapshot_offers(options, value, |a, b| b.1.total_cmp(&a.1))
     }
 
     fn first_available(choices: &[(i32, f64)], used: &[i32]) -> f64 {
-        choices.iter().find(|(snap, _)| *snap < 0 || !used.contains(snap))
-            .map_or(f64::NEG_INFINITY, |(_, value)| *value)
+        crate::assignment::available_snapshot_offer(choices, used).unwrap_or(f64::NEG_INFINITY)
     }
 
     fn totals_with_power(song: &SongObjective<'_, '_>, members: &[usize], assigned: &[i32],
@@ -1262,7 +1270,7 @@ impl<'k, 'a> Combined<'k, 'a> {
         let mut by_power = HashMap::default();
         let mut domains: Vec<Vec<usize>> = Vec::new();
         for (index, song) in self.songs.iter().enumerate() {
-            if song.adapter.combo_bound.is_none() && song.adapter.deterministic.is_none() {
+            if song.adapter.combo_bound.is_none() && song.adapter.deterministic.is_none() && song.replay_bound.is_none() {
                 continue;
             }
             let next = domains.len();
@@ -1306,7 +1314,7 @@ impl<'k, 'a> Combined<'k, 'a> {
                 };
                 song.adapter.combo_bound.as_ref().and_then(|shared| {
                     assemble(&shared.lock().unwrap_or_else(|error| error.into_inner()))
-                }).or_else(|| assemble(song.adapter.deterministic.as_ref()?))
+                }).or_else(|| assemble(song.adapter.deterministic.as_ref().or(song.replay_bound.as_ref())?))
             }).collect::<Vec<_>>();
             if rows.len() < 2 { continue; }
             let count = rows.len() as f64;
@@ -1548,10 +1556,13 @@ impl<'k, 'a> Combined<'k, 'a> {
                 .iter_mut()
                 .zip(&totals)
                 .map(|(song, &t)| {
-                    song.adapter.bound(t).min(
-                        song.adapter
-                            .cheap_assignment_bound(members, t, assigned, from),
-                    )
+                    let mut upper = song.adapter.bound(t).min(
+                        song.adapter.cheap_assignment_bound(members, t, assigned, from),
+                    );
+                    if let Some(bound) = &mut song.replay_bound {
+                        upper = upper.min(bound.score_ceiling(members, assigned, from, t.power, Criterion::Mean));
+                    }
+                    upper
                 })
                 );
         }
@@ -1602,19 +1613,20 @@ impl<'k, 'a> Combined<'k, 'a> {
                         };
                         let t = totals[index];
                         let adapter = &mut song.adapter;
-                        let reuses_direct_bound = expensive && from > 0
+                        let reuses_direct_bound = expensive && (from > 0 || !adapter.fixed_box)
                             && adapter.deterministic.is_some() && adapter.kernel.seeds.is_empty();
                         let value = if reuses_direct_bound {
                             // The initial pass already included the direct deterministic ceiling.
                             adapter.refine_cutoff = target;
-                            Some(adapter.refine_deterministic_order_bound(members, t, assigned, from, target, previous))
+                            // The first pass already priced this chart with the same totals.
+                            Some(adapter.refine_deterministic_order_bound(members, t, assigned, from, target, previous, false))
                         } else if expensive {
                             adapter.assignment_order_bound(members, t, assigned, from, target)
                         } else {
                             adapter.shared_joint_upper(members, assigned, from, t, target)
                         };
                         if let Some(upper) = value { bounds[index] = bounds[index].min(upper); }
-                        if expensive && (!reuses_direct_bound || adapter.assignment.is_some())
+                        if expensive && (from == 0 || !reuses_direct_bound || adapter.assignment.is_some())
                             && !crate::clock::deadline_expired(deadline)
                         {
                             if let Some(upper) = adapter.assignment_bound(members, t, assigned, from) {
@@ -2181,6 +2193,9 @@ impl Objective for Combined<'_, '_> {
                 .collect();
             song.adapter.prepare_assignment_power(song.base);
             song.adapter.prepare_assignment(members, options);
+            if let Some(bound) = &mut song.replay_bound {
+                bound.prepare_fixed_score_assignment(members, options);
+            }
         }
     }
     fn cheap_assignment_bound(
@@ -2195,7 +2210,9 @@ impl Objective for Combined<'_, '_> {
             let upper = if upper >= self.floor {
                 self.joint_prefix_upper(members, assigned, from, t.power).map_or(upper, |grouped| upper.min(grouped))
             } else { upper };
-            if self.same_power || upper < self.floor { return upper; }
+            if upper < self.floor || self.same_power && self.songs.iter().all(|song| song.replay_bound.is_none()) {
+                return upper;
+            }
             return upper.min(self.upper(members, assigned, from, false, f64::INFINITY, t.power));
         }
         self.upper(members, assigned, from, false, f64::INFINITY, t.power)
@@ -2289,8 +2306,10 @@ impl Objective for Combined<'_, '_> {
         }
         if let Some(record) = self.inherited_ceiling(members, assigned, from) { coarse = coarse.min(record.mean); }
         if coarse < limit || crate::clock::preparation_expired() { return Some(coarse); }
-        if self.joint.is_none() && from == 0 && self.ordered_snapshot_programs
-            && self.songs.len() >= 16 && limit.is_finite() && limit > 0.0
+        let shared_replay = self.same_power && self.songs.iter().any(|song| song.replay_bound.is_some())
+            && self.songs.iter().all(|song| song.replay_bound.is_some() || song.adapter.deterministic.is_some());
+        if self.joint.is_none() && from == 0 && (self.ordered_snapshot_programs && self.songs.len() >= 16
+            || shared_replay && self.songs.len() > 1) && limit.is_finite() && limit > 0.0
             && self.joint_options.iter().fold(1usize, |count, row| count.saturating_mul(row.len())) >= 256
         {
             self.prepare_joint(true);
@@ -2600,8 +2619,10 @@ pub(crate) fn search_shared(input: SharedInput<'_>) -> Result<search::Output, St
             }, &[])?;
             if let Some(hit) = scout.hits.first() { initial.push(hit.team.clone()); }
         }
-        if section_reference && initial.is_empty() && seeds.is_empty()
-            && !gekiso::uses_full_replay(env.master, &charts[0], &seeds)
+        let custom_score_seed = !charts[0].luck && (charts[0].accuracy.great > 0.0
+            || charts[0].accuracy.miss_every > 0);
+        if (section_reference || custom_score_seed) && initial.is_empty() && seeds.is_empty()
+            && (!gekiso::uses_full_replay(env.master, &charts[0], &seeds) || custom_score_seed)
             && !locked && deadline - started >= 80.0
         {
             let scout = crate::progress::with_callback(None, || search_scored(Input {

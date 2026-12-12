@@ -193,7 +193,7 @@ impl Engine {
         let (engine, scoped_input) = view.as_ref().map_or((&*self, input), |(engine, input)| (engine, input));
         let mut prepared = engine.prepare_arena(scoped_input, &songs, &sources)?;
         prepared.arena = arena;
-        let mut result = engine.run_prepared_arena(scoped_input, &songs, &mut prepared, started, now, None)?;
+        let mut result = engine.run_prepared_arena(scoped_input, &songs, &mut prepared, started, now, None, None)?;
         result["cachedCharts"] = json!(self.cached_chart_keys());
         Ok(result)
     }
@@ -254,6 +254,7 @@ impl Engine {
         started: f64,
         now: &dyn Fn() -> f64,
         reference_proof: Option<&mut gekiso_objective::SharedProof>,
+        reference_scores: Option<&mut Vec<Value>>,
     ) -> Result<Value, String> {
         let _slots = crate::objectives::slot_table_scope();
         let request = &input["request"];
@@ -342,6 +343,11 @@ impl Engine {
             section_reference: reference_proof.is_some(),
             proof: reference_proof,
         })?;
+        if let Some(scores) = reference_scores.filter(|_| output.proven) {
+            *scores = output.hits.first().map_or_else(Vec::new, |hit| {
+                master::rows(&hit.detail["songs"]).into_iter().map(|part| part["detail"].clone()).collect()
+            });
+        }
         let hits: Vec<_> = output
             .hits
             .iter()

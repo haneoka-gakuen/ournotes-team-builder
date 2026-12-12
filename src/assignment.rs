@@ -1,5 +1,28 @@
 //! Reusable maximum-weight matching scratch, including the small top-column
 //! search used by the website for up to five remaining snap slots.
+pub(crate) fn snapshot_offers(
+    choices: &[i32],
+    value: impl Fn(i32) -> f64,
+    order: impl Fn(&(i32, f64), &(i32, f64)) -> std::cmp::Ordering,
+) -> Vec<(i32, f64)> {
+    let mut offers = Vec::with_capacity(5);
+    // Four occupied snapshots cannot exhaust five distinct witnesses.
+    for &snap in choices {
+        let entry = (snap, value(snap));
+        if entry.1.is_nan() { continue; }
+        let at = offers.partition_point(|known| order(known, &entry).is_le());
+        if at < 5 && !offers.iter().any(|&(known, _)| known == snap) {
+            if offers.len() == 5 { offers.pop(); }
+            offers.insert(at, entry);
+        }
+    }
+    offers
+}
+
+pub(crate) fn available_snapshot_offer(offers: &[(i32, f64)], assigned: &[i32]) -> Option<f64> {
+    offers.iter().find(|(snap, _)| *snap < 0 || !assigned.contains(snap)).map(|&(_, value)| value)
+}
+
 pub(crate) const SLOT_MASKS: [&[usize]; 6] = [
     &[0],
     &[1, 2, 4, 8, 16],

@@ -574,6 +574,7 @@ struct Assignment {
     set_low: f64,
     exact_low: f64,
     programs: Option<ProgramAssignments>,
+    role_domain: Option<crate::skill_roles::Domain>,
     proof_domain: Option<usize>,
 }
 struct ProgramAssignments {
@@ -2580,6 +2581,12 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         true
     }
     fn remaining_bound(&mut self, a: &Assignment, from: usize, totals: Totals) -> f64 {
+        if (3..=4).contains(&from) && !self.any_snap_bonus
+            && !self.input.objective.generic_assignment_product()
+            && a.power_order.len() == 5 && a.skill_order.len() == 5
+        {
+            return self.tail_bound(a, from, totals);
+        }
         let mut table = std::mem::take(&mut self.pools[from]);
         self.tables(&mut table, a, from);
         let power = self.matching.maximum(&table.power, table.columns, None);
@@ -2723,6 +2730,53 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         self.pools[from] = table;
         result
     }
+    fn tail_bound(&mut self, a: &Assignment, from: usize, totals: Totals) -> f64 {
+        let available = |snap: i32| snap < 0 || !a.used[snap as usize];
+        let index = |slot: usize, snap: i32| {
+            let column = if snap < 0 { self.width - 1 } else { snap as usize };
+            a.team[slot] * self.width + column
+        };
+        let Some(first) = a.power_order[from].iter().copied().find(|&snap| available(snap)) else {
+            return f64::NEG_INFINITY;
+        };
+        let power = if from == 4 {
+            self.snap_power[index(4, first)]
+        } else {
+            let Some(last) = a.power_order[4].iter().copied().find(|&snap| available(snap)) else {
+                return f64::NEG_INFINITY;
+            };
+            if first < 0 || first != last {
+                (self.snap_power[index(3, first)] + self.snap_power[index(4, last)]).next_up()
+            } else {
+                // When both rows want the same physical snapshot, at least
+                // one must take its second choice.
+                let with = |slot: usize, other: usize| {
+                    let next = a.power_order[slot].iter().copied()
+                        .find(|&snap| snap != first && available(snap));
+                    next.map_or(f64::NEG_INFINITY, |next| {
+                        (self.snap_power[index(slot, next)] + self.snap_power[index(other, first)]).next_up()
+                    })
+                };
+                with(3, 4).max(with(4, 3))
+            }
+        };
+        if power <= NONE / 2.0 { return f64::NEG_INFINITY; }
+        let skill = (from..5).try_fold(0.0_f64, |sum, slot| {
+            let snap = a.skill_order[slot].iter().copied().find(|&snap| available(snap))?;
+            Some((sum + self.skill[index(slot, snap)]).next_up())
+        }).unwrap_or(f64::NEG_INFINITY);
+        if skill <= NONE / 2.0 { return f64::NEG_INFINITY; }
+        let limit = self.assignment_necessary_limit(a);
+        let upper = Totals {
+            power: (totals.power + power).next_up(),
+            skill: (totals.skill + skill).next_up(),
+            skill_low: 0.0,
+            bonus: totals.bonus,
+        };
+        self.input.objective.assignment_order_bound(&a.team, upper, &a.assigned, from, limit)
+            .unwrap_or_else(|| self.assignment_bound(a, upper, from))
+    }
+
     fn assignment_totals(&self, members: &[usize], picks: &[i32], mut totals: Totals) -> Totals {
         for (&member, &snap) in members.iter().zip(picks) {
             let column = if snap < 0 { self.width - 1 } else { snap as usize };
@@ -3059,6 +3113,7 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             set_low: f64::NEG_INFINITY,
             exact_low,
             programs: None,
+            role_domain: None,
             proof_domain: None,
         };
         let base_total = a.base_power.iter().fold(0.0, |sum, v| sum + v);
@@ -3498,6 +3553,9 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
         a.power_order = ordered(&self.snap_power);
         a.skill_order = ordered(&self.skill);
         a.programs = self.program_assignments(a, totals);
+        a.role_domain = self.input.constraints.skill_roles.as_ref().map(|roles| {
+            roles.prepare_domain(&a.team, &a.options)
+        });
         self.snap_walk(a, 0, totals)
     }
     fn program_assignments(&mut self, a: &Assignment, base: Totals) -> Option<ProgramAssignments> {
@@ -3664,7 +3722,9 @@ impl<'a, O: Objective + ?Sized> Runner<'a, O> {
             self.unexplored = self.unexplored.max(bound);
             return Ok(());
         }
-        if self.input.constraints.skill_roles.as_ref().is_some_and(|roles| !roles.feasible(&a.team, &a.assigned, slot, &a.options)) { return Ok(()); }
+        if let Some((roles, domain)) = self.input.constraints.skill_roles.as_ref().zip(a.role_domain.as_ref()) {
+            if !domain.feasible(roles, &a.team, &a.assigned[..slot]) { return Ok(()); }
+        }
         if self.team_filter
             && !self.input.objective.feasible_assignment(&a.team, &a.assigned, slot, &a.options)
         {

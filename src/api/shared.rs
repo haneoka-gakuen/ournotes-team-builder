@@ -11,6 +11,13 @@ use crate::{
 // Five slots of three integer components each sum exactly in binary64 at this magnitude.
 const EXACT_POWER_COMPONENT: u64 = 1 << 49;
 
+struct ScoreOffers {
+    power: Vec<(i32, f64)>,
+    high: Vec<(i32, f64)>,
+    low: Vec<(i32, f64)>,
+    bonus: Vec<(i32, f64)>,
+}
+
 struct SongObjective<'a> {
     objective: Box<dyn Objective + 'a>,
     music: power::Music,
@@ -26,6 +33,62 @@ struct SongObjective<'a> {
     member_base: Vec<f64>,
     domain_power: Vec<f64>,
     ranking_totals: Totals,
+    score_offers: Option<[ScoreOffers; 5]>,
+}
+impl SongObjective<'_> {
+    fn prepare_score_offers(&mut self, members: &[usize], options: &[Vec<i32>], width: usize) {
+        let column = |snap: i32| if snap < 0 { width - 1 } else { snap as usize };
+        let high = |a: &(i32, f64), b: &(i32, f64)| b.1.total_cmp(&a.1);
+        let low = |a: &(i32, f64), b: &(i32, f64)| a.1.total_cmp(&b.1);
+        self.score_offers = Some(std::array::from_fn(|slot| {
+            let start = members[slot] * width;
+            ScoreOffers {
+                power: crate::assignment::snapshot_offers(&options[slot], |snap| self.slots[slot][column(snap)], high),
+                high: crate::assignment::snapshot_offers(&options[slot], |snap| self.skills[start + column(snap)].1, high),
+                low: crate::assignment::snapshot_offers(&options[slot], |snap| self.skills[start + column(snap)].0, low),
+                bonus: crate::assignment::snapshot_offers(&options[slot], |snap| {
+                    if snap < 0 { 0.0 } else { self.objective.snap_bonus(snap as usize) }
+                }, high),
+            }
+        }));
+    }
+    fn prefix_bonus(&self, members: &[usize], used: &[i32]) -> Option<f64> {
+        let offers = self.score_offers.as_ref()?;
+        Some(members.iter().enumerate().map(|(slot, &member)| {
+            let bonus = if let Some(&snap) = used.get(slot) {
+                if snap < 0 { 0.0 } else { self.objective.snap_bonus(snap as usize).max(0.0) }
+            } else {
+                crate::assignment::available_snapshot_offer(&offers[slot].bonus, used).unwrap_or(0.0).max(0.0)
+            };
+            self.objective.member_bonus(member) + bonus
+        }).sum())
+    }
+    fn score_prefix_totals(
+        &self, members: &[usize], assigned: &[i32], from: usize, width: usize, bonus: Option<f64>,
+    ) -> Option<Totals> {
+        let offers = self.score_offers.as_ref()?;
+        let mut t = Totals::default();
+        let used = &assigned[..from];
+        for (slot, &member) in members.iter().enumerate() {
+            let (power, skill, low) = if slot < from {
+                let snap = assigned[slot];
+                let col = if snap < 0 { width - 1 } else { snap as usize };
+                let (low, high) = self.skills[member * width + col];
+                (self.slots[slot][col].max(f64::NEG_INFINITY),
+                    high.max(f64::NEG_INFINITY), low.min(f64::INFINITY))
+            } else {
+                let offer = &offers[slot];
+                (crate::assignment::available_snapshot_offer(&offer.power, used).unwrap_or(f64::NEG_INFINITY),
+                    crate::assignment::available_snapshot_offer(&offer.high, used).unwrap_or(f64::NEG_INFINITY),
+                    crate::assignment::available_snapshot_offer(&offer.low, used).unwrap_or(f64::INFINITY))
+            };
+            t.power = (t.power + power).next_up();
+            t.skill = (t.skill + skill).next_up();
+            t.skill_low += low;
+        }
+        t.bonus = bonus.or_else(|| self.prefix_bonus(members, used))?;
+        Some(t)
+    }
 }
 struct LinearGroup {
     song: usize,
@@ -310,6 +373,7 @@ impl Combined<'_> {
         let score_tie = self.plan.as_ref().is_some_and(Plan::score_tie);
         let mut rank_sums = self.reward_cutoff.as_ref().map(|_| [0.0_f64; 3]);
         let event_bonus = self.prune_chart_replay.then(|| {
+            if let Some(bonus) = self.songs[0].prefix_bonus(members, &assigned[..from]) { return bonus; }
             let objective = &self.songs[0].objective;
             members.iter().enumerate().map(|(slot, &member)| {
                 let choices = if slot < from {
@@ -326,32 +390,38 @@ impl Combined<'_> {
         });
         for song in &mut self.songs {
             let mut t = Totals::default();
-            for (slot, &m) in members.iter().enumerate() {
-                let choices = if slot < from {
-                    std::slice::from_ref(&assigned[slot])
-                } else {
-                    &self.options[slot]
-                };
-                let (mut power, mut skill, mut skill_low, mut bonus) =
-                    (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, 0.0_f64);
-                for &snap in choices {
-                    if slot >= from && snap >= 0 && assigned[..from].contains(&snap) {
-                        continue;
+            if let Some(score_totals) = song.score_prefix_totals(
+                members, assigned, from, width, event_bonus.or((!self.event).then_some(0.0)),
+            ) {
+                t = score_totals;
+            } else {
+                for (slot, &m) in members.iter().enumerate() {
+                    let choices = if slot < from {
+                        std::slice::from_ref(&assigned[slot])
+                    } else {
+                        &self.options[slot]
+                    };
+                    let (mut power, mut skill, mut skill_low, mut bonus) =
+                        (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, 0.0_f64);
+                    for &snap in choices {
+                        if slot >= from && snap >= 0 && assigned[..from].contains(&snap) {
+                            continue;
+                        }
+                        let col = if snap < 0 { width - 1 } else { snap as usize };
+                        let weights = song.skills[m * width + col];
+                        power = power.max(song.slots[slot][col]);
+                        skill = skill.max(weights.1);
+                        skill_low = skill_low.min(weights.0);
+                        if event_bonus.is_none() && snap >= 0 {
+                            bonus = bonus.max(song.objective.snap_bonus(snap as usize));
+                        }
                     }
-                    let col = if snap < 0 { width - 1 } else { snap as usize };
-                    let weights = song.skills[m * width + col];
-                    power = power.max(song.slots[slot][col]);
-                    skill = skill.max(weights.1);
-                    skill_low = skill_low.min(weights.0);
-                    if event_bonus.is_none() && snap >= 0 {
-                        bonus = bonus.max(song.objective.snap_bonus(snap as usize));
+                    t.power = (t.power + power).next_up();
+                    t.skill = (t.skill + skill).next_up();
+                    t.skill_low += skill_low;
+                    if event_bonus.is_none() {
+                        t.bonus += song.objective.member_bonus(m) + bonus;
                     }
-                }
-                t.power = (t.power + power).next_up();
-                t.skill = (t.skill + skill).next_up();
-                t.skill_low += skill_low;
-                if event_bonus.is_none() {
-                    t.bonus += song.objective.member_bonus(m) + bonus;
                 }
             }
             if let Some(bonus) = event_bonus { t.bonus = bonus; }
@@ -877,6 +947,7 @@ impl Objective for Combined<'_> {
                 .prepare_power(Arc::clone(&song.snap_power), width);
             song.objective.prepare_assignment_power(song.base_power);
             song.objective.prepare_assignment(members, options);
+            song.prepare_score_offers(members, options, width);
         }
         if power_exact {
             self.prepared_power_members.as_mut().unwrap().extend_from_slice(members);
@@ -954,7 +1025,11 @@ impl Objective for Combined<'_> {
     fn partial_refined_assignment_domains(&self) -> bool { self.songs.iter().all(|song| song.objective.partial_refined_assignment_domains()) }
     fn prepare_assignment_domain(&mut self, members: &[usize], options: &[Vec<i32>], complete: bool) {
         self.options = options.to_vec();
-        for song in &mut self.songs { song.objective.prepare_assignment_domain(members, options, complete); }
+        let width = self.snaps.len() + 1;
+        for song in &mut self.songs {
+            song.objective.prepare_assignment_domain(members, options, complete);
+            song.prepare_score_offers(members, options, width);
+        }
     }
     fn assignment_order_bound(&mut self, members: &[usize], _t: Totals, assigned: &[i32], from: usize, limit: f64) -> Option<f64> {
         if self.event { return None; }
@@ -962,6 +1037,7 @@ impl Objective for Combined<'_> {
         if coarse < limit { return Some(coarse); }
         let width = self.snaps.len() + 1;
         let totals: Vec<_> = self.songs.iter().map(|song| {
+            if let Some(totals) = song.score_prefix_totals(members, assigned, from, width, Some(0.0)) { return totals; }
             let mut t = Totals::default();
             for (slot, &member) in members.iter().enumerate() {
                 let choices = if slot < from { std::slice::from_ref(&assigned[slot]) } else { self.options[slot].as_slice() };
@@ -1182,7 +1258,7 @@ impl Combined<'_> {
         // the score replays cached and assemble the full details for survivors.
         let mut replayed = vec![false; chart_count];
         if let Some((limit, suffix, caps)) = bound.as_ref().filter(|(_, _, caps)| {
-            self.plan.is_some() && caps.iter().all(|&upper| upper >= 0.0)
+            self.prune_chart_replay && caps.iter().all(|&upper| upper >= 0.0)
         }) {
             let prioritize = chart_count >= 8;
             if prioritize && self.song_evaluations >= self.replay_order_refresh {
@@ -1224,7 +1300,9 @@ impl Combined<'_> {
         let mut parts = Vec::with_capacity(chart_count);
         for (index, (song, p)) in self.songs.iter_mut().zip(&powers).enumerate() {
             if let Some((limit, suffix, _)) = &bound {
-                let upper = ((prefix + suffix[index]).next_up() / chart_count as f64).next_up();
+                let remaining = (prefix + suffix[index]).next_up();
+                let rounding = (1.0 + chart_count as f64 * f64::EPSILON).next_up();
+                let upper = ((remaining * rounding).next_up() / chart_count as f64).next_up();
                 // A PT tie can still improve another reward, score, or power.
                 if upper < *limit {
                     self.skipped_song_evaluations += (chart_count - index) as u64;
@@ -1573,6 +1651,7 @@ impl Engine {
                 member_base: Vec::new(),
                 domain_power: Vec::new(),
                 ranking_totals: Totals::default(),
+            score_offers: None,
             });
         }
         let affine = (effects.is_empty()

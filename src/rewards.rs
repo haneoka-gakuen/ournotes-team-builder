@@ -2763,9 +2763,9 @@ type PricingFrontiers = Vec<Vec<Option<[Vec<i32>; 5]>>>;
 type JointRewardOffers = [[Vec<(usize, f64, f64, f64)>; 5]; 5];
 #[derive(Clone)]
 struct ConverterOptions {
-    rows: [[[u32; 5]; 2]; 6],
-    power: [[f64; 2]; 5],
-    extras: [[f64; 2]; 5],
+    rows: [[u32; 2]; 6],
+    power: [f64; 2],
+    extras: [f64; 2],
 }
 pub(crate) struct ConverterPartition {
     power: f64,
@@ -3047,7 +3047,7 @@ pub(crate) struct DeterministicBound {
     normal_error_floor: f64,
     normal_error_unit: f64,
     assignment_normal_error: f64,
-    converter_options: Option<ConverterOptions>,
+    converter_options: Vec<Option<ConverterOptions>>,
     physical_matching: crate::assignment::Scratch,
     physical_matrix: Vec<Vec<f64>>,
     preparation: Option<Arc<BoundPreparation>>,
@@ -5095,7 +5095,7 @@ impl DeterministicBound {
             prefix_mean: None,
             conversion_extras: Vec::new(),
             conversion_extra_cap: mul(*prefix_gain.last().unwrap(), rounding),
-            converter_options: None,
+            converter_options: vec![None; members.len()],
             physical_matching: crate::assignment::Scratch::default(),
             physical_matrix: Vec::new(),
             preparation: Some(Arc::clone(&prepared)),
@@ -5264,8 +5264,12 @@ impl DeterministicBound {
         self.joint_rewards = None;
         self.joint_mean = None;
         self.prefix_mean = None;
-        self.converter_options = None;
-        self.snapshot_power = power;
+        if !Arc::ptr_eq(&self.snapshot_power, &power) {
+            self.snapshot_power(power);
+        }
+        if !Arc::ptr_eq(&self.snapshot_bonus, &bonus) {
+            for row in &mut self.pricing_frontiers { row.fill(None); }
+        }
         self.snapshot_bonus = bonus;
         if self.duals.is_empty() {
             let with_bonus = self.snapshot_bonus.iter().any(|&b| b != 0.0);
@@ -5298,6 +5302,8 @@ impl DeterministicBound {
         for (slot, &m) in members.iter().enumerate() {
             if self.option_cache[m].as_ref() != Some(&options[slot]) {
                 self.pricing_frontiers[m].fill(None);
+                self.converter_options[m] = None;
+                self.score_frontiers[m] = Arc::default();
                 let mut raw_envelopes = [[0.0; 5]; 6];
                 let mut raw_means = [0.0_f64; 6];
                 let mut offers = Vec::new();
@@ -5687,10 +5693,13 @@ impl DeterministicBound {
         self.joint_rewards = None;
         self.joint_mean = None;
         self.prefix_mean = None;
-        self.converter_options = None;
         for (slot, &member) in members.iter().enumerate() {
-            self.pricing_frontiers[member].fill(None);
-            let needs_rows = self.option_cache[member].as_ref() != Some(&options[slot])
+            let options_changed = self.option_cache[member].as_ref() != Some(&options[slot]);
+            if options_changed {
+                self.pricing_frontiers[member].fill(None);
+                self.converter_options[member] = None;
+            }
+            let needs_rows = options_changed
                 || price && (self.score_frontiers[member].is_empty()
                     || mode == ScoreRows::AllPrices && self.mean_prices_only[member]);
             let priced = (price && needs_rows).then(|| {
@@ -5703,7 +5712,7 @@ impl DeterministicBound {
                 self.set_fixed_score_options(member, fixed);
                 self.score_frontiers[member] = frontiers;
                 self.mean_prices_only[member] = mean_only;
-            } else if !price && self.fixed_score_options[member].as_ref()
+            } else if !price && options_changed && self.fixed_score_options[member].as_ref()
                 .is_some_and(|row| row.options == options[slot])
             {
                 let row = self.fixed_score_options[member].as_ref().unwrap().clone();
@@ -6610,6 +6619,83 @@ impl DeterministicBound {
         let excess = (minimum - self.conversion_extra_cap).next_down().max(0.0);
         (excess / self.converted).next_down().max(0.0)
     }
+    fn prepare_converter_options(&mut self, members: &[usize]) {
+        for &member in members {
+            if self.converter_options[member].is_some() { continue; }
+            let mut rows = [[[0.0_f64; 5]; 2]; 6];
+            let mut powers = [f64::NEG_INFINITY; 2];
+            let mut extras = [f64::INFINITY; 2];
+            for &snap in self.option_cache[member].as_ref().unwrap() {
+                let index = member * self.width + (snap + 1) as usize;
+                let category = usize::from(self.converters[index]);
+                let column = if snap < 0 { self.width - 1 } else { snap as usize };
+                let power = self.snapshot_power[member * self.width + column];
+                powers[category] = powers[category].max(power);
+                extras[category] = extras[category].min(self.conversion_extras[index]);
+                for (count, categories) in rows.iter_mut().enumerate() {
+                    let weights = self.shared[self.ids[index][count] as usize];
+                    for (value, weight) in categories[category].iter_mut().zip(weights) {
+                        *value = value.max(weight);
+                    }
+                }
+            }
+            let rows = rows.map(|categories| categories.map(|row| self.intern(row)));
+            self.converter_options[member] = Some(ConverterOptions {
+                rows,
+                power: powers,
+                extras,
+            });
+        }
+    }
+
+    fn converter_partition(
+        &self,
+        members: &[usize],
+        assigned: &[i32],
+        base_power: f64,
+        power_bound: f64,
+        fixed: usize,
+        mask: usize,
+    ) -> Option<ConverterPartition> {
+        let from = assigned.len();
+        let count = (fixed + mask.count_ones() as usize).min(self.capacity);
+        let mut ids = [0; 5];
+        let mut power = base_power;
+        let mut minimum = 0.0_f64;
+        for slot in 0..5 {
+            let member = members[slot];
+            let (points, extra) = if let Some(&snap) = assigned.get(slot) {
+                let index = member * self.width + (snap + 1) as usize;
+                ids[slot] = self.ids[index][count];
+                (
+                    self.snapshot_power[member * self.width
+                        + if snap < 0 { self.width - 1 } else { snap as usize }],
+                    self.conversion_extras[index],
+                )
+            } else {
+                let category = (mask >> (slot - from)) & 1;
+                let options = self.converter_options[member].as_ref().unwrap();
+                ids[slot] = options.rows[count][category];
+                (options.power[category], options.extras[category])
+            };
+            if points == f64::NEG_INFINITY { return None; }
+            power = add(power, points);
+            minimum = (minimum + extra).next_down().max(0.0);
+        }
+        let excess = (minimum - self.conversion_extra_cap).next_down().max(0.0);
+        Some(ConverterPartition {
+            power: power.min(power_bound),
+            ids,
+            deduction: (excess / self.converted).next_down().max(0.0),
+        })
+    }
+
+    fn fixed_converter_count(&self, members: &[usize], assigned: &[i32]) -> usize {
+        members.iter().zip(assigned).filter(|&(&member, &snap)| {
+            self.converters[member * self.width + (snap + 1) as usize]
+        }).count()
+    }
+
     pub(crate) fn converter_partitions(
         &mut self,
         members: &[usize],
@@ -6618,98 +6704,39 @@ impl DeterministicBound {
         base_power: f64,
         power_bound: f64,
     ) -> Option<Vec<ConverterPartition>> {
-        if self.capacity == 0 || from == 5 {
-            return None;
-        }
-        if self.converter_options.is_none() {
-            let mut rows = [[[[0.0_f64; 5]; 5]; 2]; 6];
-            let mut powers = [[f64::NEG_INFINITY; 2]; 5];
-            let mut extras = [[f64::INFINITY; 2]; 5];
-            for (slot, &member) in members.iter().enumerate() {
-                for &snap in self.option_cache[member].as_ref().unwrap() {
-                    let index = member * self.width + (snap + 1) as usize;
-                    let category = self.converters[index] as usize;
-                    let power = self.snapshot_power[member * self.width
-                        + if snap < 0 {
-                            self.width - 1
-                        } else {
-                            snap as usize
-                        }];
-                    powers[slot][category] = powers[slot][category].max(power);
-                    extras[slot][category] =
-                        extras[slot][category].min(self.conversion_extras[index]);
-                    for (c, categories) in rows.iter_mut().enumerate() {
-                        let weights = self.shared[self.ids[index][c] as usize];
-                        for (event, value) in categories[category][slot].iter_mut().enumerate() {
-                            *value = value.max(weights[event]);
-                        }
-                    }
-                }
-            }
-            let rows =
-                rows.map(|categories| categories.map(|slots| slots.map(|row| self.intern(row))));
-            self.converter_options = Some(ConverterOptions {
-                rows,
-                power: powers,
-                extras,
-            });
-        }
-        let options = self.converter_options.as_ref().unwrap().clone();
-        let fixed = (0..from)
-            .filter(|&slot| {
-                self.converters[members[slot] * self.width + (assigned[slot] + 1) as usize]
-            })
-            .count();
-        let mut out = Vec::new();
-        for mask in 0usize..1 << (5 - from) {
-            let c = (fixed + mask.count_ones() as usize).min(self.capacity);
-            let mut ids = [0; 5];
-            let mut power = base_power;
-            let mut minimum = 0.0_f64;
-            let mut possible = true;
-            for slot in 0..5 {
-                let member = members[slot];
-                let (p, extra) = if slot < from {
-                    let snap = assigned[slot];
-                    let index = member * self.width + (snap + 1) as usize;
-                    ids[slot] = self.ids[index][c];
-                    (
-                        self.snapshot_power[member * self.width
-                            + if snap < 0 {
-                                self.width - 1
-                            } else {
-                                snap as usize
-                            }],
-                        self.conversion_extras[index],
-                    )
-                } else {
-                    let category = (mask >> (slot - from)) & 1;
-                    ids[slot] = options.rows[c][category][slot];
-                    (
-                        options.power[slot][category],
-                        options.extras[slot][category],
-                    )
-                };
-                if p == f64::NEG_INFINITY {
-                    possible = false;
-                    break;
-                }
-                power = add(power, p);
-                minimum = (minimum + extra).next_down().max(0.0);
-            }
-            if !possible {
-                continue;
-            }
-            let excess = (minimum - self.conversion_extra_cap).next_down().max(0.0);
-            let deduction = (excess / self.converted).next_down().max(0.0);
-            out.push(ConverterPartition {
-                power: power.min(power_bound),
-                ids,
-                deduction,
-            });
-        }
-        Some(out)
+        if self.capacity == 0 || from == 5 { return None; }
+        self.prepare_converter_options(members);
+        let assigned = &assigned[..from];
+        let fixed = self.fixed_converter_count(members, assigned);
+        Some((0..1usize << (5 - from)).filter_map(|mask| {
+            self.converter_partition(members, assigned, base_power, power_bound, fixed, mask)
+        }).collect())
     }
+
+    pub(crate) fn converter_exclusion(
+        &mut self,
+        members: &[usize],
+        assigned: &[i32],
+        base_power: f64,
+        power_bound: f64,
+        criterion: crate::objectives::Criterion,
+        cutoff: f64,
+    ) -> Option<f64> {
+        if self.capacity == 0 || assigned.len() == 5 { return None; }
+        self.prepare_converter_options(members);
+        let fixed = self.fixed_converter_count(members, assigned);
+        let mut upper = f64::NEG_INFINITY;
+        for mask in 0..1usize << (5 - assigned.len()) {
+            if let Some(part) = self.converter_partition(members, assigned, base_power, power_bound, fixed, mask) {
+                upper = upper.max(self.partition_score(&part, criterion));
+                // This partition alone can meet the cutoff. The remaining
+                // partitions cannot establish exclusion for this prefix.
+                if upper > cutoff { return None; }
+            }
+        }
+        Some(upper)
+    }
+
     fn partition_coefficients(&mut self, part: &ConverterPartition) -> Arc<Vec<f64>> {
         let values = self.order_coefficients(part.ids);
         if part.deduction > 0.0 {
@@ -6736,6 +6763,8 @@ impl DeterministicBound {
     pub(crate) fn snapshot_power(&mut self, power: Arc<Vec<f64>>) {
         self.nonnegative_snapshots = power.iter().all(|value| value.is_finite() && *value >= 0.0);
         if !Arc::ptr_eq(&self.snapshot_power, &power) {
+            for row in &mut self.pricing_frontiers { row.fill(None); }
+            self.converter_options.fill(None);
             self.window_score_cache.entries.clear();
             self.priced_score_options.iter_mut().for_each(VecDeque::clear);
             self.score_frontiers.fill(Arc::default());

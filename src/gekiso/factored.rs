@@ -2472,7 +2472,11 @@ impl<'a> ScoreTree<'a, '_> {
                     let score_type = i32::from(self.trace.bytes[at]);
                     at += 1;
                     let note = &self.chart.full.notes[(id - 1) as usize];
-                    Self::before_score_command(&mut state.score, &mut state.pending_calculation, &mut state.last, note.time_ms)?;
+                    if state.pending_calculation.is_some_and(|previous| {
+                        state.score.note_needs_score_barrier(note.time_ms, previous)
+                    }) {
+                        Self::flush_score(&mut state.score, &mut state.pending_calculation, &mut state.last)?;
+                    }
                     state.score.add_note(note.time_ms, life, id, note.op, score_type);
                 }
                 2 => {
@@ -3025,6 +3029,7 @@ fn settle_profiles(
     }
 
     let scores = ReplayedScores {
+        base_and_bonus: deterministic_score_parts(master, chart, values.iter().copied().zip(range_values.iter().copied())),
         scores: live::summarize(power, values),
         range_scores: std::array::from_fn(|range| {
             range_values.iter().map(|row| row[range]).sum::<f64>() / 120.0

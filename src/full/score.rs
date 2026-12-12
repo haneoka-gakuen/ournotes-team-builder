@@ -1,7 +1,7 @@
 //! Score-factor frame logging with native binary32 undo and replay.
 use super::core::{self, Combo};
 use crate::{master::LiveTables, num::f};
-use std::{cell::RefCell, collections::BTreeMap, ops::{Deref, DerefMut, Index, IndexMut}, rc::Rc, sync::Arc};
+use std::{cell::{Cell, RefCell}, ops::{Deref, DerefMut, Index, IndexMut}, rc::Rc, sync::Arc};
 use rustc_hash::FxHashMap;
 #[derive(Clone, Default)]
 pub struct FactorCommand {
@@ -134,7 +134,7 @@ pub struct Observation {
     pub luck: f64,
     pub judge: f64,
 }
-type NoteCells = Rc<RefCell<Vec<i32>>>;
+type NoteCells = Rc<[Cell<i32>]>;
 const MISSING_SCORE: i32 = i32::MIN;
 pub(crate) struct NoteMemo {
     bases: Rc<Vec<[Option<f64>; 7]>>,
@@ -181,7 +181,7 @@ impl NoteMemo {
         if let Some(row) = states.get(&key) { return Some(Rc::clone(row)); }
         let limit = 4 * 1024 * 1024 / std::mem::size_of::<i32>();
         if self.cells == 0 || self.cells > limit / (states.len() + 1) { return None; }
-        let row = Rc::new(RefCell::new(vec![MISSING_SCORE; self.cells]));
+        let row: NoteCells = (0..self.cells).map(|_| Cell::new(MISSING_SCORE)).collect();
         states.insert(key, Rc::clone(&row));
         Some(row)
     }
@@ -294,13 +294,13 @@ impl<'a> Calculator<'a> {
         }
         let Some(row) = &self.memo_rows[grade_index] else { return Ok(None); };
         let index = (((base as usize - 1) * memo.combos.len() + bucket) * 2 + usize::from(life <= 0)) * memo.luck_variants + luck;
-        let cached = row.borrow()[index];
+        let cached = row[index].get();
         if cached != MISSING_SCORE { return Ok(Some(cached)); }
         let combo_factor = f(gekiso * f(self.factors.combo + memo.combos[bucket]));
         let score_up = self.memo_ups[grade_index];
         let luck = f(f(percent as f64) / 100.0);
         let value = self.core(life, op, grade, combo_factor, score_up, luck)?;
-        row.borrow_mut()[index] = value;
+        row[index].set(value);
         Ok(Some(value))
     }
     pub(crate) fn cache_bases(&mut self) {
@@ -558,7 +558,7 @@ pub struct Incremental<'a> {
     added: i32,
     last_command: i32,
     pub score: i32,
-    fixed: BTreeMap<i32, i32>,
+    fixed: Vec<(i32, i32)>,
     pending_fixed: Option<(i32, i32)>,
     pub rank_bonus: i32,
 }
@@ -584,7 +584,7 @@ impl<'a> Incremental<'a> {
             added: -1,
             last_command: -1,
             score: 0,
-            fixed: BTreeMap::new(),
+            fixed: Vec::new(),
             pending_fixed: None,
             rank_bonus: 0,
         }
@@ -664,6 +664,17 @@ impl<'a> Incremental<'a> {
         let write = (core::frame(write_time) as usize).min(self.max_frame - 1);
         let read = (core::frame(read_time).max(0) as usize).min(self.max_frame - 1);
         write <= read
+    }
+
+    pub(crate) fn note_needs_score_barrier(&self, write_time: i32, read_time: i32) -> bool {
+        let write = (core::frame(write_time) as usize).min(self.max_frame - 1);
+        let read = (core::frame(read_time).max(0) as usize).min(self.max_frame - 1);
+        if write > read { return false; }
+        // An integer note subtotal can be appended without an intermediate
+        // calculation if that calculation would only rewind integer scores.
+        self.previous > read as i32 || read - write > 8 || (write..=read).any(|frame| {
+            !self.factors[frame / FRAMES_PER_CHUNK][frame % FRAMES_PER_CHUNK].is_empty()
+        })
     }
 
     pub(crate) fn has_pending_fixed_score(&self) -> bool {
@@ -803,10 +814,10 @@ impl<'a> Incremental<'a> {
         }
         if let Some((time, score)) = self.pending_fixed.take() {
             let frame = core::frame(time);
-            if self.fixed.contains_key(&frame) {
+            if self.fixed_score(frame).is_some() {
                 return Err("two fixed scores in one frame".into());
             }
-            self.fixed.insert(frame, score);
+            self.fixed.push((frame, score));
             if (0..self.max_frame as i32).contains(&frame) { self.mark(frame as usize); }
             self.last_command = self.last_command.max(frame);
             self.score = self.score.wrapping_add(score);
@@ -815,11 +826,16 @@ impl<'a> Incremental<'a> {
         self.added = -1;
         Ok(self.score)
     }
+    #[inline]
+    fn fixed_score(&self, frame: i32) -> Option<i32> {
+        self.fixed.iter().find_map(|&(at, score)| (at == frame).then_some(score))
+    }
+
     fn undo(&mut self, frame: usize) {
         let chunk = frame / FRAMES_PER_CHUNK;
         let at = frame % FRAMES_PER_CHUNK;
         self.score = self.score.wrapping_sub(self.note_scores[chunk][at]);
-        if let Some(&value) = self.fixed.get(&(frame as i32)) {
+        if let Some(value) = self.fixed_score(frame as i32) {
             self.score = self.score.wrapping_sub(value);
         }
         if !self.factors[frame / FRAMES_PER_CHUNK][frame % FRAMES_PER_CHUNK].is_empty() {
@@ -849,7 +865,7 @@ impl<'a> Incremental<'a> {
                     self.score = self.score.wrapping_add(value);
                 }
             }
-            if let Some(&value) = self.fixed.get(&(frame as i32)) {
+            if let Some(value) = self.fixed_score(frame as i32) {
                 self.score = self.score.wrapping_add(value);
                 self.rank_bonus = self.rank_bonus.wrapping_add(value);
             }
@@ -863,7 +879,9 @@ impl<'a> Incremental<'a> {
             self.factor_order.extend(0..fl.len());
             self.factor_order.as_mut_slice()
         };
-        factor_order.sort_unstable_by_key(|&i| (fl[i].time, fl[i].owner, i));
+        if !fl.windows(2).all(|pair| (pair[0].time, pair[0].owner) <= (pair[1].time, pair[1].owner)) {
+            factor_order.sort_unstable_by_key(|&i| (fl[i].time, fl[i].owner, i));
+        }
         let mut note_stack = [0usize, 1, 2, 3, 4, 5, 6, 7];
         let note_order = if nl.len() <= note_stack.len() {
             &mut note_stack[..nl.len()]
@@ -872,7 +890,9 @@ impl<'a> Incremental<'a> {
             self.note_order.extend(0..nl.len());
             self.note_order.as_mut_slice()
         };
-        note_order.sort_unstable_by_key(|&i| (nl[i].time, nl[i].id, i));
+        if !nl.windows(2).all(|pair| (pair[0].time, pair[0].id) <= (pair[1].time, pair[1].id)) {
+            note_order.sort_unstable_by_key(|&i| (nl[i].time, nl[i].id, i));
+        }
         let (mut a, mut b) = (0, 0);
         let mut subtotal = 0_i32;
         while a < factor_order.len() || b < note_order.len() {
@@ -896,7 +916,7 @@ impl<'a> Incremental<'a> {
             Rc::make_mut(&mut self.note_scores[chunk])[at] = subtotal;
             self.score = self.score.wrapping_add(subtotal);
         }
-        if let Some(&value) = self.fixed.get(&(frame as i32)) {
+        if let Some(value) = self.fixed_score(frame as i32) {
             self.score = self.score.wrapping_add(value);
             self.rank_bonus = self.rank_bonus.wrapping_add(value);
         }

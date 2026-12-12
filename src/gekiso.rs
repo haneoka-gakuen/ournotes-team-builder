@@ -2490,6 +2490,36 @@ pub struct ReplayedScores {
     #[serde(flatten)]
     pub scores: Scores,
     pub range_scores: [f64; 3],
+    #[serde(skip)]
+    pub(crate) base_and_bonus: Option<[f64; 2]>,
+}
+
+/// The fixed placement award is rounded per order, so it cannot be recovered
+/// from average section scores. Retain both means while the orders are here.
+fn deterministic_score_parts(
+    master: &Master,
+    chart: &Chart,
+    rows: impl Iterator<Item = ReplayValue>,
+) -> Option<[f64; 2]> {
+    if chart.luck || chart.range_percent.len() != 3
+        || !crate::rewards::deterministic_ranges(master, chart)
+            .is_some_and(|ranges| ranges.windows(2).all(|pair| pair[0].1 < pair[1].0))
+    {
+        return None;
+    }
+    let mut totals = [0.0; 2];
+    let mut count = 0;
+    for (score, ranges) in rows {
+        let mut base = score as i32;
+        for (raw, &percent) in ranges.into_iter().zip(&chart.range_percent) {
+            let bonus = crate::num::i32((i64::from(raw as i32) * i64::from(percent)) as f64 / 100.0);
+            base = base.wrapping_sub(bonus);
+            totals[1] += f64::from(bonus);
+        }
+        totals[0] += f64::from(base);
+        count += 1;
+    }
+    (count == 120).then(|| totals.map(|value| value / f64::from(count)))
 }
 
 pub(crate) fn replay_order(
@@ -2966,6 +2996,7 @@ fn replay_orders_original(master:&Master,chart:&Chart,deck:&[Performer],seeds:&[
     };
     Ok(Some(ReplayedScores {
         scores: live::summarize(power, values.iter().map(|value| value.0).collect()),
+        base_and_bonus: (!random).then(|| deterministic_score_parts(master, chart, values.iter().copied())).flatten(),
         range_scores: std::array::from_fn(|range| {
             values.iter().map(|value| value.1[range]).sum::<f64>() / values.len() as f64
         }),
@@ -3025,6 +3056,8 @@ pub(crate) fn replay_bounded_mean_samples(
     Ok(Some(ReplayedScores {
         scores: live::summarize(power, values.iter().map(|value| value.0).collect()),
         range_scores: std::array::from_fn(|range| values.iter().map(|value| value.1[range]).sum::<f64>() / 120.0),
+        base_and_bonus: (!replay_random(master, chart, deck))
+            .then(|| deterministic_score_parts(master, chart, values.iter().copied())).flatten(),
     }))
 }
 
