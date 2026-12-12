@@ -6,7 +6,7 @@ use crate::{
     power::{matches_targets, Member, Snap},
 };
 mod prepared;
-pub(crate) use prepared::{prepare, Played, Prepared};
+pub(crate) use prepared::{prepare, ControlPrograms, Played, Prepared};
 
 enum Value {
     Static(bool),

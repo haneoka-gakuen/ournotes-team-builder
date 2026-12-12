@@ -1,6 +1,7 @@
 //! Gekiso context caches and safe level/support bounds for exact search.
 mod shared;
 mod replay_health;
+mod repair_windows;
 pub(crate) mod sections;
 use crate::{
     full::conditions::Performer,
@@ -11559,7 +11560,7 @@ fn replay_combo_budget(
         .fold(0usize, |sum, value| sum.saturating_add(value).min(total))
 }
 
-fn replay_combo_ceiling(master: &Master, chart: &Chart, budget: usize, opening: Option<&OpeningConversion>) -> Vec<f64> {
+fn replay_combo_ceiling(master: &Master, chart: &Chart, budget: usize, repaired: Option<&HashSet<i32>>) -> Vec<f64> {
     let mut times = Vec::new();
     let mut breaks = Vec::new();
     let mut delivery = vec![0usize; chart.full.notes.len() + 1];
@@ -11567,7 +11568,7 @@ fn replay_combo_ceiling(master: &Master, chart: &Chart, budget: usize, opening: 
         for note in &frame.judged {
             times.push(note.time_ms);
             delivery[note.note_id as usize] = index;
-            if matches!(note.judgement, 1 | 2) && opening.is_none_or(|opening| !opening.notes.contains(&note.note_id)) {
+            if matches!(note.judgement, 1 | 2) && repaired.is_none_or(|notes| !notes.contains(&note.note_id)) {
                 breaks.push((note.time_ms, index));
             }
         }
@@ -12346,6 +12347,7 @@ struct ReplayObjective<'a> {
     bound: Option<crate::rewards::DeterministicBound>,
     break_bound: Option<crate::rewards::DeterministicBound>,
     break_domain: Option<replay_health::BreakDomain>,
+    repair_windows: Option<repair_windows::Prepared<'a>>,
     coefficient: f64,
     shapes: HashMap<ReplayShape, u32>,
     conversion_rows: HashSet<i32>,
@@ -12933,6 +12935,7 @@ impl Objective for ReplayObjective<'_> {
     fn prepare_dominance(&mut self, power: f64) { self.alias_allowed = power * self.coefficient < i32::MAX as f64; }
     fn prepare_assignment_power(&mut self,power:f64) {self.base_power=power;}
     fn prepare_power(&mut self, power: Arc<Vec<f64>>, _width: usize) {
+        if let Some(windows) = &mut self.repair_windows { windows.set_power(Arc::clone(&power)); }
         self.snapshot_power = Some(Arc::clone(&power));
         if let Some(bound) = &mut self.bound { bound.snapshot_power(Arc::clone(&power)); }
         if let Some(bound) = &mut self.break_bound { bound.snapshot_power(power); }
@@ -13006,6 +13009,10 @@ impl Objective for ReplayObjective<'_> {
             .map(|b| b.score_ceiling(&team.members, &team.snaps, 5, totals.power, self.criterion));
         let life = self.assignment_health(&team.members, &team.snaps, 5);
         let mut upper = upper.unwrap_or(f64::INFINITY).min(self.unpenalized_bound(totals));
+        if let Some(bound) = self.repair_windows.as_mut().and_then(|windows|
+            windows.upper(self.chart, &team.members, &team.snaps, 5, totals.power, self.criterion, None)) {
+            upper = upper.min(bound);
+        }
         if let Some(projected) = self.projected_upper(&team.members, &team.snaps, 5, totals.power) {
             upper = upper.min(projected);
         }
@@ -13134,15 +13141,21 @@ impl Objective for ReplayObjective<'_> {
         }
         if let Some(window) = &mut self.just_window { window.prepare_assignment(members, options); }
         if let Some(b) = &mut self.bound {
-            b.prepare_score_assignment(members, options);
+            if self.criterion == Criterion::Mean { b.prepare_mean_prices(members, options); }
+            else { b.prepare_score_assignment(members, options); }
         }
+        if let Some(windows) = &mut self.repair_windows { windows.prepare(members, options); }
         if let Some(domain) = &mut self.break_domain { domain.prepare(members, options); }
         if let Some(b) = &mut self.break_bound {
-            b.prepare_score_assignment(members, options);
+            b.prepare_fixed_score_assignment(members, options);
         }
     }
     fn assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
         self.split_projection = false;
+        if let Some(groups) = self.repair_windows.as_ref().and_then(|windows| windows.groups(members, options, false)) {
+            return Some(groups);
+        }
+
         if self.chart.luck && self.supports_projection_domains() {
             if let Some(domains) = self.projection_domains(members, options) {
                 self.split_projection = true;
@@ -13166,6 +13179,9 @@ impl Objective for ReplayObjective<'_> {
         split.then_some(domains)
     }
     fn refine_assignment_domains(&mut self, members: &[usize], options: &[Vec<i32>]) -> Option<Vec<Vec<Vec<i32>>>> {
+        if let Some(groups) = self.repair_windows.as_ref().and_then(|windows| windows.groups(members, options, true)) {
+            return Some(groups);
+        }
         if self.chart.luck || !self.supports_projection_domains() { return None; }
         self.projection_domains(members, options).or_else(|| self.combo_domains(members, options))
     }
@@ -13196,6 +13212,12 @@ impl Objective for ReplayObjective<'_> {
         if self.preserved_breaks(proof, members, assigned, from) {
             if let Some(bound) = &mut self.break_bound {
                 upper = upper.min(bound.score_ceiling(members, assigned, from, t.power, self.criterion));
+            }
+        }
+        if upper >= limit {
+            if let Some(bound) = self.repair_windows.as_mut().and_then(|windows|
+                windows.upper(self.chart, members, assigned, from, t.power, self.criterion, Some((self.base_power, t, limit)))) {
+                upper = upper.min(bound);
             }
         }
         let mut health = self.combined_health(proof, t.power, upper);
@@ -13741,7 +13763,7 @@ fn replay_ceiling_inputs(master: &Master, chart: &Chart, members: &[Member], sna
     });
     let remaining = if opening.is_some() { 0 } else { combo_budget };
     let streaks = replay_combo_streaks(master, chart, members, snaps, opening.as_ref(), remaining);
-    let combo = replay_combo_ceiling(master, chart, remaining, opening.as_ref());
+    let combo = replay_combo_ceiling(master, chart, remaining, opening.as_ref().map(|opening| &opening.notes));
     let limits = replay_limits(master, chart, members, snaps);
     let relaxed = relaxed_replay_master(master, limits.dead_before_live);
     ReplayCeilingInputs { combo_budget, combo, streaks, opening_grades, limits, relaxed }
@@ -13827,8 +13849,9 @@ fn search_levels(
             .and_then(|health| health.global(false));
         let mut preparation = [None, None];
         let streak_cap = streaks.as_ref().map(|streaks| streaks.envelope(streaks.by_limit.len() - 1));
-        let bound = replay_bound(env.master, &relaxed, chart, env.members, env.snaps, &combo,
+        let mut bound = replay_bound(env.master, &relaxed, chart, env.members, env.snaps, &combo,
             limits.dead_after, opening_grades.as_deref(), &mut preparation[0], None, streak_cap)?;
+        if let Some(bound) = &mut bound { bound.retain_single_chart_prices(); }
         let break_bound = if bound.is_some() && health.is_some() && breaks_are_damaging
             && (combo_budget > 0 || limits.grades[1] > 0.0 || limits.grades[2] > 0.0)
         {
@@ -13846,6 +13869,7 @@ fn search_levels(
         let member_combo = combo_rosters.then(|| env.members.iter().map(|member| {
             crate::rewards::maximum_combo(&relaxed, std::slice::from_ref(member), &chart.setup.missions) - 1.0
         }).collect());
+        let repair_windows = bound.as_ref().and_then(|_| repair_windows::Prepared::new(env.master, &relaxed, chart, env.members, env.snaps, 6));
         let projection_master = relaxed.clone();
         let life_bounds = (!chart.luck && limits.dead_after.is_none() && bound.is_some() && health.is_some())
             .then(|| ReplayLifeBounds { relaxed, combo, plain_combo: if break_bound.is_some() { plain_combo } else { None },
@@ -13861,6 +13885,7 @@ fn search_levels(
             criterion,
             bonuses,
             coefficient,
+            repair_windows,
             bound,
             break_domain: break_domain.filter(|_| break_bound.is_some()),
             break_bound,

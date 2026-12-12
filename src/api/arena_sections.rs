@@ -453,6 +453,7 @@ impl Engine {
                 });
             let response = (|| -> Result<Value, String> {
                 let mut results = Vec::new();
+                let mut single = None;
                 for song in &songs {
                     let key = song.to_string();
                     let expired = now() >= deadline;
@@ -468,9 +469,9 @@ impl Engine {
                     if expired {
                         break;
                     }
-                    let mut single = input.clone();
+                    let single = single.get_or_insert_with(|| input.clone());
                     single["request"]["goal"]["songs"] = json!([song]);
-                    let response = self.run_arena_sections(&single, started, now)?;
+                    let response = self.run_arena_sections(single, started, now)?;
                     results.extend(master::rows(&response["results"]).into_iter().cloned());
                     let complete = response["stopReason"] == "complete";
                     multiple.results.insert(key, response);

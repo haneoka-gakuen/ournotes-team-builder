@@ -1804,8 +1804,8 @@ impl Objective for EventObjective {
     ) -> Option<[f64; 3]> {
         if !self.rank_other_reward { return None; }
         let core = self.core.as_ref()?;
-        let score = core.played_score_upper(totals.power, assigned, from, true)
-            .map_or_else(|| self.score_upper(totals), |played| self.score_upper(totals).min(played));
+        let global = self.score_upper(totals).min(core.coarse_score_upper(totals).unwrap_or(f64::INFINITY));
+        let score = core.played_score_upper(totals.power, assigned, from, true).map_or(global, |played| global.min(played));
         let rank = self.rank_bound(score);
         let mean = core.played_score_upper(totals.power, assigned, from, false);
         let bonus = self.assignment_other_bonus(members, assigned, from);
@@ -1905,7 +1905,7 @@ impl Objective for EventObjective {
         self.core.as_mut()?.play_domains(members, options, true)
     }
     fn partial_assignment_domains(&self) -> bool {
-        self.core.as_ref().is_none_or(|core| !core.supports_play_domains())
+        self.rank_other_reward || self.core.as_ref().is_none_or(|core| !core.supports_play_domains())
     }
     fn partial_refined_assignment_domains(&self) -> bool { true }
     fn prepare_assignment_domain(&mut self, members: &[usize], options: &[Vec<i32>], complete: bool) {

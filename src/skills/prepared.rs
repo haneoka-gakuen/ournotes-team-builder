@@ -126,13 +126,56 @@ struct PlayKey {
     short_windows: [u64; 7],
     short_assist: u64,
 }
+/// Recovery and judgement-conversion programs shared by charts with the same resolved skills.
+#[derive(Default)]
+pub(crate) struct ControlPrograms {
+    pub ids: Vec<usize>,
+    pub slots: Vec<Slot>,
+    pub converters: Vec<usize>,
+    pub without_recovery: Vec<usize>,
+}
+
 pub(crate) struct Played {
     pub(crate) slots: Arc<Vec<Slot>>,
     pub(crate) ids: Vec<usize>,
     pub(crate) shapes: usize,
     pub(crate) healthy: bool,
     pub(crate) converters: Vec<usize>,
+    controls: OnceLock<Arc<ControlPrograms>>,
 }
+
+impl Played {
+    pub(crate) fn control_programs(&self) -> Arc<ControlPrograms> {
+        Arc::clone(self.controls.get_or_init(|| {
+            let mut seen = rustc_hash::FxHashMap::default();
+            let mut result = ControlPrograms::default();
+            result.ids.reserve(self.slots.len());
+            for (slot, &converter) in self.slots.iter().zip(&self.converters) {
+                let id = *seen.entry((slot.recovery, converter)).or_insert_with(|| {
+                    let id = result.slots.len();
+                    result.slots.push(slot.clone());
+                    result.converters.push(converter);
+                    id
+                });
+                result.ids.push(id);
+            }
+            for id in 0..result.slots.len() {
+                let converter = result.converters[id];
+                let canonical = *seen.entry((0, converter)).or_insert_with(|| {
+                    let mut slot = result.slots[id].clone();
+                    slot.recovery = 0;
+                    let next = result.slots.len();
+                    result.slots.push(slot);
+                    result.converters.push(converter);
+                    next
+                });
+                result.without_recovery.push(canonical);
+            }
+            Arc::new(result)
+        }))
+    }
+}
+
 pub(crate) struct Prepared {
     pub(crate) slots: Arc<Vec<Slot>>,
     raw_slot_classes: OnceLock<(Vec<usize>, usize)>,
@@ -446,6 +489,7 @@ impl Prepared {
             shapes: intern.len(),
             healthy,
             converters,
+            controls: OnceLock::new(),
         });
         if cache.len() >= 8 {
             cache.remove(0);
