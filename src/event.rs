@@ -749,8 +749,11 @@ impl EventObjective {
         self.rank_other_reward = true;
         if let Some(core) = &mut self.core { core.track_reward_orders(); }
     }
+    fn local_rank(&self) -> bool {
+        self.rank_other_reward && self.core.as_ref().is_some_and(LiveCore::localized)
+    }
     fn prepare_reward_assignment(&mut self, members: &[usize], options: &[Vec<i32>]) {
-        if self.additive_orders() {
+        if self.additive_orders() && !self.local_rank() {
             for (slot, choices) in options.iter().enumerate() {
                 let member = members[slot];
                 if self.member_profiles[member] == u32::MAX
@@ -817,6 +820,13 @@ impl EventObjective {
                     .iter()
                     .map(|&s| self.other_snap(s))
                     .fold(f64::NEG_INFINITY, f64::max);
+        }
+        if self.local_rank() {
+            if self.ordered.is_empty() && self.other_snap_top > 0.0 {
+                self.ordered = (0..self.other_snap.len()).filter(|&index| self.other_snap[index] > 0.0).collect();
+                self.ordered.sort_unstable_by(|&a, &b| self.other_snap[b].total_cmp(&self.other_snap[a]));
+            }
+            return;
         }
         self.ordered = options
             .iter()
@@ -996,7 +1006,8 @@ impl EventObjective {
     }
     fn reward_bound(&self, bonus: f64, rank: i32) -> f64 {
         let value = |grade| {
-            self.value_upper(bonus, grade) + self.tie * self.other_upper(self.max_other, grade)
+            let main = self.value_upper(bonus, grade);
+            if self.tie == 0.0 { main } else { main + self.tie * self.other_upper(self.max_other, grade) }
         };
         if self.nonmonotone() {
             (2..=rank).map(value).fold(0.0, f64::max)
@@ -1728,7 +1739,7 @@ impl Objective for EventObjective {
     }
     fn prepare_power(&mut self, snapshots: Arc<Vec<f64>>, width: usize) {
         if let Some(core) = &mut self.core { core.prepare_power_table(Arc::clone(&snapshots), width); }
-        if *self.snap_power != *snapshots {
+        if !Arc::ptr_eq(&self.snap_power, &snapshots) && *self.snap_power != *snapshots {
             self.member_profiles.fill(u32::MAX);
         }
         self.snap_power = snapshots;
@@ -1816,20 +1827,33 @@ impl Objective for EventObjective {
         };
         let mut upper = [self.reward_bound(totals.bonus, rank), secondary, score];
         if !self.nonmonotone() {
-            let domain = core.reward_domain_curve().map(|orders| (orders, totals.power));
+            let domain = core.reward_domain_curves(totals.power, &assigned[..from]);
             let curve = (from == 5).then(|| core.reward_order_curve(members, assigned, totals.power)).flatten();
-            for (orders, scale) in curve.into_iter().chain(domain) {
+            for (orders, scale, loss) in curve.map(|(curve, scale)| (curve, scale, 0.0)).into_iter().chain(domain) {
                 // Integer rewards accumulate exactly across the 120 orders.
                 // Fractional item expectations retain the outward-rounded bound.
+                let projected = |value: f64| ((value * scale).next_up() - loss).next_up();
+                let least = projected(*orders.first()?);
+                let most = projected(*orders.last()?);
+                let mut previous = self.rank(least);
+                if previous >= rank { continue; }
+                if previous == self.rank(most) {
+                    upper[0] = upper[0].min(self.value_upper(totals.bonus, previous));
+                    upper[1] = upper[1].min(self.other_upper(bonus, previous));
+                    continue;
+                }
                 let mut start = 0;
                 let mut sums = [0.0_f64; 2];
-                let mut previous = 2;
                 for threshold in &self.chart.as_ref()?.ranks {
-                    let end = orders.partition_point(|value| (value * scale).next_up() < threshold.required as f64);
+                    let required = threshold.required as f64;
+                    if required <= least || required > most { continue; }
+                    let end = orders.partition_point(|value| projected(*value) < required);
                     if end < start { return Some(upper); }
-                    let count = (end - start) as f64;
-                    sums[0] += count * self.value_upper(totals.bonus, previous);
-                    sums[1] += count * self.other_upper(bonus, previous);
+                    if end != start {
+                        let count = (end - start) as f64;
+                        sums[0] += count * self.value_upper(totals.bonus, previous);
+                        sums[1] += count * self.other_upper(bonus, previous);
+                    }
                     previous = previous.max(threshold.rank);
                     start = end;
                 }
@@ -1846,8 +1870,10 @@ impl Objective for EventObjective {
             }
         }
         if let Some(mean) = mean {
-            upper[0] = upper[0].min(self.mean_bound(totals.bonus, bonus, mean));
-            upper[1] = upper[1].min(self.other_mean_bound(bonus, mean));
+            if self.rank(mean) < rank {
+                upper[0] = upper[0].min(self.mean_bound(totals.bonus, bonus, mean));
+                upper[1] = upper[1].min(self.other_mean_bound(bonus, mean));
+            }
             upper[2] = upper[2].min(mean);
         }
         Some(upper)
@@ -1855,6 +1881,7 @@ impl Objective for EventObjective {
     fn ranking_score_upper(
         &mut self, members: &[usize], totals: Totals, assigned: &[i32], from: usize,
     ) -> Option<f64> {
+        if self.local_rank() { return self.core.as_ref()?.played_score_upper(totals.power, assigned, from, false); }
         self.mean_assignment_score_upper(members, assigned, from, totals.power)
     }
     fn joint_targets(&mut self, limit: f64) -> Option<Vec<JointTarget>> {
@@ -1905,7 +1932,7 @@ impl Objective for EventObjective {
         self.core.as_mut()?.play_domains(members, options, true)
     }
     fn partial_assignment_domains(&self) -> bool {
-        self.rank_other_reward || self.core.as_ref().is_none_or(|core| !core.supports_play_domains())
+        !self.local_rank() && (self.rank_other_reward || self.core.as_ref().is_none_or(|core| !core.supports_play_domains()))
     }
     fn partial_refined_assignment_domains(&self) -> bool { true }
     fn prepare_assignment_domain(&mut self, members: &[usize], options: &[Vec<i32>], complete: bool) {
@@ -1951,6 +1978,7 @@ impl Objective for EventObjective {
         if let Some(mean) = self.core.as_ref()?.played_score_upper(t.power, assigned, from, false) {
             return Some(self.mean_bound(t.bonus, other, mean));
         }
+        if self.local_rank() { return None; }
         let upper = self.projection(members, assigned, from, t, other)?.0;
         if upper <= limit {
             return Some(upper);

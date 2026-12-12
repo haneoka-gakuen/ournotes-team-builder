@@ -49,13 +49,113 @@ struct PlayedAssignment {
     power: f64,
     picks: [Vec<(f64, f64)>; 5],
     maxima: [(f64, f64); 5],
-    rank_orders: Option<(Arc<Vec<(usize, f64)>>, [usize; 5])>,
+    domain: (bool, [usize; 5]),
+    rank_positions: [usize; 5],
+    rank_mapping: [usize; 5],
     rank_ceiling: Vec<f64>,
+    priced_ceiling: Vec<f64>,
+    priced_losses: Vec<[f64; 5]>,
 }
 // A fixed conversion and recovery program leaves only additive skill coefficients.
+// Timed GREAT/GOOD upgrades do not change the combo or the LIFE trajectory.
+// Keep their note gains on their own activation. For simultaneous skill
+// effects, allow every reachable upgrade, even across overlapping windows.
+struct LocalConversions {
+    controls: Vec<usize>,
+    boosted: Vec<usize>,
+    gains: Vec<[f64; 5]>,
+}
+impl LocalConversions {
+    // With only one opening rescue available it always repairs the first
+    // matching misses. This upper timeline equips it and lets every slot heal
+    // at the maximum rate. Unavailable rescues only reduce combo and LIFE.
+    fn ceiling(&self, input: &Input, slots: &[Slot], width: usize, recovery: i32) -> Option<Linear> {
+        let mut rescue: Option<&Slot> = None;
+        let mut location = None;
+        for (index, slot) in slots.iter().enumerate() {
+            let Some(convert) = slot.convert.as_ref().filter(|row| row.at_start) else { continue; };
+            let column = index % width;
+            if column == 0 || location.is_some_and(|prior| column != prior)
+                || rescue.is_some_and(|prior| {
+                    let initial = prior.convert.as_ref().unwrap();
+                    initial.seconds.is_none() || initial.seconds != convert.seconds
+                        || initial.judgements != convert.judgements || initial.judgement != convert.judgement
+                })
+                || convert.judgements.iter().any(|&grade| input.judge_frac[grade] > input.judge_frac[convert.judgement])
+            { return None; }
+            location = Some(column);
+            let quota = |row: &Slot| row.convert.as_ref().unwrap().limit.unwrap_or(f64::INFINITY);
+            if rescue.is_none_or(|prior| quota(slot) > quota(prior)) { rescue = Some(slot); }
+        }
+        let grades = if let Some(slot) = rescue {
+            live::converted_slot_judgements(input, std::slice::from_ref(slot), &[0, 1, 2, 3, 4], &self.boosted)
+        } else {
+            self.boosted.clone()
+        };
+        let life = live::LifeProgram::new(input, &grades)?.summary(input, [recovery; 5])?;
+        Some(model::played_linear(input, &grades, &life))
+    }
+    fn new(input: &Input, programs: &skills::ControlPrograms, slots: &[Slot], high: &Linear) -> Option<Self> {
+        let grades = input.judgements.as_deref()?;
+        let mut boosted = grades.to_vec();
+        let mut controls: Vec<_> = (0..programs.slots.len()).collect();
+        let mut gains = vec![[0.0; 5]; controls.len()];
+        let mut any = false;
+        if input.damage[3..=5].iter().any(|&damage| damage != 0.0)
+            || input.judge_frac[3..=5].iter().any(|&value| !(0.0..=input.judge_frac[5]).contains(&value))
+            || input.adjustment < 0.0 || input.difficulty_factor < 0.0
+            || input.note_frac.iter().any(|&note| note < 0.0)
+            || input.combo_table.iter().any(|&(_, value)| value < 0.0)
+            || slots.iter().any(|slot|
+                slot.effects.iter().any(|effect| effect.release_judgements.contains(&5)
+                    || effect.kind != 2000 && !effect.judgements.contains(&5)
+                        && effect.judgements.iter().any(|&grade| matches!(grade, 3 | 4)))
+                || slot.cumulative.iter().any(|factor| !factor.judgements.contains(&5)
+                    && factor.judgements.iter().any(|&grade| matches!(grade, 3 | 4))))
+        { return None; }
+        for (id, slot) in programs.slots.iter().enumerate() {
+            let Some(convert) = &slot.convert else { continue; };
+            if convert.at_start {
+                if convert.judgements.iter().any(|&grade| grade > 2) { return None; }
+                continue;
+            }
+            if convert.judgement != 5 || convert.judgements.iter().any(|&grade| !matches!(grade, 3..=5)) {
+                return None;
+            }
+            controls[id] = programs.slots.iter().position(|candidate|
+                candidate.convert.is_none() && candidate.recovery == slot.recovery)?;
+            let duration = convert.seconds.map_or_else(
+                || window_ms(slot.effects.first().map(|effect| effect.seconds).unwrap_or(5.0), slot.extension_ms),
+                |seconds| window_ms(seconds, 0.0),
+            );
+            any = true;
+            for (event, &start) in input.skill_times.iter().take(5).enumerate() {
+                let from = input.clock.frame_time(start);
+                let until = input.clock.frame_time(from.checked_add(duration)?);
+                let first = input.times.partition_point(|&time| time <= from);
+                let last = input.times.partition_point(|&time| time <= until);
+                for i in first..last {
+                    if !convert.judgements.contains(&grades[i]) { continue; }
+                    boosted[i] = 5;
+                    let delta = input.judge_frac[5] - input.judge_frac[grades[i]];
+                    gains[id][event] = (gains[id][event] + input.adjustment * input.difficulty_factor
+                        * input.note_frac[i] * high.conversion_combo[i] * delta).next_up();
+                }
+            }
+        }
+        any.then_some(Self { controls, boosted, gains })
+    }
+}
+pub(crate) struct RescueCeiling {
+    pub column: usize,
+    pub maximum: f64,
+    pub gains: Vec<f64>,
+}
+
 struct PlayedTrajectory {
     id: usize,
     grades: Arc<Vec<usize>>,
+    nominal: Arc<Vec<usize>>,
     life: Option<live::LifeProgram>,
 }
 struct PlayedModel {
@@ -66,11 +166,11 @@ struct PlayedModel {
 }
 struct PlayedDomain {
     early_recovery: Option<Vec<usize>>,
-    rank_orders: Option<Arc<Vec<(usize, f64)>>>,
+    rank_orders: Option<Vec<(f64, [u8; 5])>>,
     models: Vec<Arc<PlayedModel>>,
     frequencies: [Vec<(usize, usize, u32)>; 5],
     base: (f64, f64),
-    weights: FxHashMap<(usize, usize), (f64, f64)>,
+    weights: FxHashMap<(usize, usize), (f64, f64, Vec<f64>)>,
     rows: FxHashMap<(usize, usize), PlayedRow>,
     bytes: usize,
 }
@@ -175,6 +275,8 @@ pub struct LiveCore {
     isolated_models: FxHashMap<(usize, usize), (Vec<usize>, Linear)>,
     broad_play: bool,
     programs: Arc<skills::ControlPrograms>,
+    conversions: Option<LocalConversions>,
+    covered: bool,
     recovery_observed: FxHashMap<[usize; 5], bool>,
     played_trajectories: FxHashMap<[usize; 10], Arc<PlayedTrajectory>>,
     played_grades: FxHashMap<Arc<Vec<usize>>, Arc<PlayedTrajectory>>,
@@ -480,6 +582,10 @@ impl LiveCore {
         } else {
             model::linear(&input)
         };
+        let conversions = broad_play.then(|| LocalConversions::new(&input, &programs, &slots, &high)).flatten();
+        let ceiling = conversions.as_ref().and_then(|local| local.ceiling(&input, &slots, width, recovery));
+        let covered = ceiling.is_some();
+        if let Some(model) = ceiling { high = model; }
         let mut low = if let Some(j) = &input.judgements {
             model::linear_play(&input, j, false, 0, 1.0, 0)
         } else {
@@ -660,6 +766,8 @@ impl LiveCore {
             isolated_models: FxHashMap::default(),
             broad_play,
             programs,
+            conversions,
+            covered,
             recovery_observed: FxHashMap::default(),
             played_trajectories: FxHashMap::default(),
             played_grades: FxHashMap::default(),
@@ -734,7 +842,7 @@ impl LiveCore {
                 upper.worst = upper.per_event.iter().copied().fold(f64::INFINITY, f64::min);
             }
             if let Some(j) = &self.input.judgements {
-                if skill.convert.is_some() && !self.high.ignore_releases {
+                if skill.convert.is_some() && !self.high.ignore_releases && !self.covered {
                     let extra = model::conversion_weights(
                         &self.input,
                         j,
@@ -938,23 +1046,33 @@ impl LiveCore {
         let (anchor, orders) = self.reward_curves.as_ref()?.get(&ids)?;
         Some((orders, Self::power_curve_scale(power, *anchor)))
     }
-    pub(crate) fn reward_domain_curve(&self) -> Option<&[f64]> {
-        let curve = &self.played_assignment.as_ref()?.rank_ceiling;
-        (!curve.is_empty()).then_some(curve)
+    pub(crate) fn reward_domain_curves(&self, power: f64, assigned: &[i32]) -> impl Iterator<Item = (&[f64], f64, f64)> {
+        let loss = self.played_assignment.as_ref().filter(|domain| !domain.priced_losses.is_empty()).map_or(0.0, |domain|
+            assigned.iter().enumerate().fold(0.0_f64, |sum, (slot, &snap)| {
+                (sum + domain.priced_losses[(snap + 1) as usize][slot]).next_down()
+            }).max(0.0));
+        self.played_assignment.iter().flat_map(move |domain| {
+            [(domain.rank_ceiling.as_slice(), power, 0.0), (domain.priced_ceiling.as_slice(), 1.0, loss)]
+        }).filter(|(coefficients, _, _)| !coefficients.is_empty())
     }
     pub(crate) fn played_reward_scores(&self, team: &Team, power: i32) -> Option<[f64; 120]> {
         if power < 0 { return None; }
-        let domain = self.played_assignment.as_ref()?;
-        if team.members != domain.members || team.snaps.iter().enumerate().any(|(slot, &snap)| !self.played_allowed[slot][(snap + 1) as usize]) { return None; }
-        let (models, positions) = domain.rank_orders.as_ref()?;
-        let shapes = positions.map(|slot| self.shape(team.members[slot], team.snaps[slot]));
+        let assignment = self.played_assignment.as_ref()?;
+        if team.members != assignment.members || team.snaps.iter().enumerate().any(|(slot, &snap)| !self.played_allowed[slot][(snap + 1) as usize]) { return None; }
+        let domain = self.played_domains.get(&assignment.domain)?;
+        let orders = domain.rank_orders.as_ref()?;
+        let mut weights = [&[][..]; 5];
+        for (index, &slot) in assignment.rank_mapping.iter().enumerate() {
+            let position = assignment.rank_positions[slot];
+            let shape = self.shape(team.members[slot], team.snaps[slot]);
+            weights[index] = &domain.weights.get(&(position, shape))?.2;
+        }
         let scale = (1.0 + RELATIVE_ERROR) / self.input.converted_count as f64;
         let mut values = [0.0; 120];
-        for ((value, order), (model, base)) in values.iter_mut().zip(live::orders()).zip(models.iter()) {
-            let mut sum = *base;
-            for (event, &slot) in order.iter().enumerate().take(self.input.skill_times.len()) {
-                let weight = *self.played_weights.get(&(*model, shapes[slot], event))?;
-                sum = (sum + weight).next_up();
+        for (value, &(base, row)) in values.iter_mut().zip(orders) {
+            let mut sum = base;
+            for slot in 0..5 {
+                sum = (sum + weights[slot][row[slot] as usize]).next_up();
             }
             *value = ((power as f64 * sum).next_up() * scale).next_up();
         }
@@ -1325,6 +1443,34 @@ impl LiveCore {
         self.power_width = width;
     }
     pub(crate) fn supports_play_domains(&self) -> bool { self.broad_play }
+    pub(crate) fn localized(&self) -> bool { self.covered }
+    pub(crate) fn rescue_ceiling(&self) -> Option<RescueCeiling> {
+        if !self.covered { return None; }
+        let grades = &self.conversions.as_ref()?.boosted;
+        let ideal = |grades: &[usize]| {
+            let life = live::LifeProgram::new(&self.input, grades)?.summary(&self.input, [self.max_recovery; 5])?;
+            Some(model::played_linear(&self.input, grades, &life).total)
+        };
+        let base = ideal(grades)?;
+        let maximum = (self.high.prefix.last().copied()? - base).next_down();
+        if !maximum.is_finite() || maximum <= 0.0 { return None; }
+        let index = self.slots.iter().position(|slot| slot.convert.as_ref().is_some_and(|c| c.at_start))? % self.width;
+        let mut gains = Vec::with_capacity(self.slots.len() / self.width);
+        let mut by_limit = FxHashMap::default();
+        for slot in self.slots.iter().skip(index).step_by(self.width) {
+            let Some(convert) = slot.convert.as_ref().filter(|c| c.at_start) else {
+                gains.push(0.0);
+                continue;
+            };
+            let key = convert.limit.unwrap_or(f64::INFINITY).to_bits();
+            let gain = by_limit.entry(key).or_insert_with(|| {
+                let repaired = live::converted_slot_judgements(&self.input, std::slice::from_ref(slot), &[0, 1, 2, 3, 4], grades);
+                ideal(&repaired).map_or(maximum, |score| (score - base).next_up().max(0.0))
+            });
+            gains.push(*gain);
+        }
+        Some(RescueCeiling { column: index - 1, maximum, gains })
+    }
     pub(crate) fn set_assignment_power(&mut self, power: f64) {
         self.base_power = power;
         if let Some(domain) = &mut self.played_assignment { domain.power = power; }
@@ -1352,7 +1498,7 @@ impl LiveCore {
     }
     fn prepare_coarse_base(&mut self, members: &[usize], options: &[Vec<i32>]) {
         self.coarse_base = None;
-        if !self.broad_play || self.reward_curves.is_none() { return; }
+        if !self.broad_play || self.reward_curves.is_none() || self.covered { return; }
         let mut heals = [0; 5];
         let mut max_repairs = 0;
         for slot in 0..5 {
@@ -1429,7 +1575,8 @@ impl LiveCore {
         Some(power * (base + skill) * ((1.0 + RELATIVE_ERROR) / self.input.converted_count as f64))
     }
     fn program(&self, member: usize, snap: i32) -> usize {
-        self.programs.ids[self.at(member, snap)]
+        let id = self.programs.ids[self.at(member, snap)];
+        self.conversions.as_ref().map_or(id, |local| local.controls[id])
     }
     fn recovery_observable(&mut self, members: &[usize], options: &[Vec<i32>]) -> bool {
         let programs: [usize; 5] =
@@ -1545,7 +1692,7 @@ impl LiveCore {
             if self.played_domains.len() >= 128 {
                 if let Some(old) = self.played_domain_order.pop_front() {
                     if let Some(domain) = self.played_domains.remove(&old) {
-                        self.played_bytes -= domain.bytes + domain.weights.capacity() * 64;
+                        self.played_bytes -= domain.bytes + domain.weights.capacity() * 80;
                     }
                 }
             }
@@ -1620,16 +1767,20 @@ impl LiveCore {
                         if let Some(known) = self.played_grades.get(&grades) {
                             return Arc::clone(known);
                         }
-                        let grades = Arc::new(grades);
+                        let nominal = Arc::new(grades);
+                        let grades = self.conversions.as_ref().map_or_else(|| Arc::clone(&nominal), |local| {
+                            Arc::new(live::converted_slot_judgements(input, &slots, order, &local.boosted))
+                        });
                         let life = live::LifeProgram::new(input, &grades);
                         self.next_trajectory += 1;
                         let trajectory = Arc::new(PlayedTrajectory {
                             id: self.next_trajectory,
+                            nominal: Arc::clone(&nominal),
                             grades: Arc::clone(&grades),
                             life,
                         });
                         if self.played_grades.len() >= 256 { self.played_grades.clear(); }
-                        self.played_grades.insert(grades, Arc::clone(&trajectory));
+                        self.played_grades.insert(nominal, Arc::clone(&trajectory));
                         trajectory
                     });
                 let recoveries = order.map(|position| slots[position].recovery);
@@ -1671,6 +1822,9 @@ impl LiveCore {
                                                 &trajectory.grades,
                                                 &life,
                                             );
+                                            if self.conversions.is_some() {
+                                                linear.total = model::played_linear(input, &trajectory.nominal, &life).total;
+                                            }
                                             linear.ignore_gates = relaxed;
                                             linear
                                         },
@@ -1741,12 +1895,26 @@ impl LiveCore {
                     .iter()
                     .map(|row| row.capacity() * std::mem::size_of::<(usize, usize, u32)>())
                     .sum::<usize>();
+            // Equal control programs share a coefficient row. Index it by
+            // (judgement/life trajectory, event) rather than hashing it again
+            // for each of the 120 permutations and every physical formation.
             let rank_orders = self.reward_curves.is_some().then(|| {
-                Arc::new(order_models.iter().map(|&context| {
-                    let model = &models[context];
-                    (model.id, (model.linear.total + error).next_up())
-                }).collect())
+                let mut lookup = vec![[[0u8; 5]; 5]; models.len()];
+                for position in 0..5 {
+                    for (index, &(context, event, _)) in frequencies[position].iter().enumerate() {
+                        lookup[context][position][event] = (index + 1) as u8;
+                    }
+                }
+                order_models.iter().zip(live::orders()).map(|(&context, order)| {
+                    let mut row = [0; 5];
+                    for (event, &position) in order.iter().enumerate() {
+                        let column = key.iter().position(|&value| value == key[position]).unwrap();
+                        row[position] = lookup[context][column][event];
+                    }
+                    ((models[context].linear.total + error).next_up(), row)
+                }).collect::<Vec<_>>()
             });
+            let bytes = bytes + rank_orders.as_ref().map_or(0, |v| v.capacity() * 16);
             PlayedDomain {
                 rank_orders,
                 base: (((if early_recovery.is_some() { 0.0 } else { mean }) + error).next_up(), (maximum + error).next_up()),
@@ -1785,7 +1953,13 @@ impl LiveCore {
                 }
                 let at = member * self.width + column;
                 let shape = self.play_profile.ids[at];
-                let weights = *domain.weights.entry((positions[position], shape)).or_insert_with(|| {
+                let weights = domain.weights.entry((positions[position], shape)).or_insert_with(|| {
+                    let mut order_weights = Vec::new();
+                    if domain.rank_orders.is_some() {
+                        order_weights.reserve_exact(domain.frequencies[positions[position]].len() + 1);
+                        order_weights.push(0.0);
+                        domain.bytes += order_weights.capacity() * 8;
+                    }
                     let slot = &self.slots[at];
                     let (mut mean, mut maximum) = (0.0, 0.0_f64);
                     for &(context, event, count) in &domain.frequencies[positions[position]] {
@@ -1803,9 +1977,13 @@ impl LiveCore {
                                         self.input.skill_times[event], Some(&model.grades))
                                 });
                             }
+                            if let Some(local) = &self.conversions {
+                                value = (value + local.gains[self.programs.ids[at]][event]).next_up();
+                            }
                             self.played_weights.insert(weight_key, value);
                             value
                         };
+                        if domain.rank_orders.is_some() { order_weights.push(value); }
                         let mean_value = if domain.early_recovery.as_ref().is_some_and(|events| events.contains(&event)) {
                             let recovery = slot.recovery;
                             let alternate = self.early_models.entry((model.trajectory, event, recovery)).or_insert_with(|| {
@@ -1830,7 +2008,7 @@ impl LiveCore {
                         mean = (mean + ((mean_value * count as f64).next_up() / 120.0).next_up()).next_up();
                         maximum = maximum.max(value);
                     }
-                    (mean.next_up(), maximum.next_up())
+                    (mean.next_up(), maximum.next_up(), order_weights)
                 });
                 Arc::make_mut(&mut cached.values).push((snap, weights.0, weights.1));
                 cached.available[column] = true;
@@ -1848,7 +2026,7 @@ impl LiveCore {
         }
         domain.bytes += (domain.rows.capacity() - row_capacity) * 128;
         self.played_bytes = self.played_bytes - bytes + domain.bytes
-            + (domain.weights.capacity() - capacity) * 64;
+            + (domain.weights.capacity() - capacity) * 80;
         let mut maxima = [(f64::NEG_INFINITY, f64::NEG_INFINITY); 5];
         let picks = std::array::from_fn(|slot| {
             let mut picks = vec![(f64::NEG_INFINITY, f64::NEG_INFINITY); self.width];
@@ -1862,43 +2040,91 @@ impl LiveCore {
             }
             picks
         });
-        let rank_orders = domain.rank_orders.as_ref().map(|orders| {
-                let mut used = [false; 5];
-                let mapping = key.map(|program| {
-                    let position = physical.iter().enumerate().position(|(i, &value)| !used[i] && value == program).unwrap();
-                    used[position] = true;
-                    position
-                });
-                (Arc::clone(orders), mapping)
+        let mut rank_ceiling = Vec::new();
+        let mut priced_ceiling = Vec::new();
+        let mut priced_losses = Vec::new();
+        let mut rank_mapping = [0; 5];
+        if let Some(orders) = &domain.rank_orders {
+            let mut used = [false; 5];
+            let mapping = key.map(|program| {
+                let position = physical.iter().enumerate().position(|(i, &value)| !used[i] && value == program).unwrap();
+                used[position] = true;
+                position
             });
-        let rank_ceiling = rank_orders.as_ref().and_then(|(orders, mapping)| {
-            let mut cache = FxHashMap::default();
-            let mut result = Vec::with_capacity(120);
-            let shape_options: [Vec<usize>; 5] = std::array::from_fn(|slot| {
-                let mut shapes: Vec<_> = options[slot].iter().map(|&snap| self.play_profile.ids[members[slot] * self.width + (snap + 1) as usize]).collect();
-                shapes.sort_unstable();
-                shapes.dedup();
-                shapes
-            });
+            rank_mapping = mapping;
             let scale = ((1.0 + RELATIVE_ERROR) / self.input.converted_count as f64).next_up();
-            for (order, &(model, base)) in live::orders().iter().zip(orders.iter()) {
-                let mut sum = base;
-                for (event, &position) in order.iter().enumerate().take(self.input.skill_times.len()) {
-                    let slot = mapping[position];
-                    let weight = if let Some(&weight) = cache.get(&(model, slot, event)) { weight } else {
-                        let value = shape_options[slot].iter().try_fold(0.0_f64, |max, shape| {
-                            self.played_weights.get(&(model, *shape, event)).map(|&weight| max.max(weight))
-                        })?;
-                        cache.insert((model, slot, event), value);
-                        value
-                    };
-                    sum = (sum + weight).next_up();
+            let mut peaks = [0.0_f64; 5];
+            let mut coefficients: [Vec<(f64, f64)>; 5] = std::array::from_fn(|slot|
+                vec![(0.0, f64::NEG_INFINITY); domain.frequencies[positions[slot]].len() + 1]);
+            let mut ceiling = self.base_power;
+            let mut valid = self.power_width == self.width && self.base_power >= 0.0;
+            let column = |snap: i32| if snap < 0 { self.width - 1 } else { snap as usize };
+            if valid {
+                for slot in 0..5 {
+                    for &snap in &options[slot] {
+                        let power = self.snap_power[members[slot] * self.width + column(snap)];
+                        valid &= power >= 0.0;
+                        peaks[slot] = peaks[slot].max(power);
+                    }
+                    ceiling = (ceiling + peaks[slot]).next_up();
                 }
-                result.push((sum * scale).next_up());
             }
-            result.sort_unstable_by(f64::total_cmp);
-            Some(result)
-        }).unwrap_or_default();
+            valid &= (1.0..=i32::MAX as f64).contains(&ceiling);
+            // For any nonnegative P <= ceiling and skill sum W,
+            // P(B+W) <= P*B + ceiling*W. Pricing each option's power
+            // and skill together avoids picking two snapshots for one slot.
+            let base = orders.iter().map(|row| row.0).fold(f64::INFINITY, f64::min);
+            valid &= base.is_finite() && base >= 0.0;
+            let price = if valid { (base / ceiling).next_down().max(0.0) } else { 0.0 };
+            for slot in 0..5 {
+                for &snap in &options[slot] {
+                    let shape = self.play_profile.ids[members[slot] * self.width + (snap + 1) as usize];
+                    let values = &domain.weights[&(positions[slot], shape)].2;
+                    let discount = if valid {
+                        let power = self.snap_power[members[slot] * self.width + column(snap)];
+                        ((peaks[slot] - power).next_down() * price).next_down()
+                    } else { 0.0 };
+                    for (entry, &weight) in coefficients[slot].iter_mut().zip(values) {
+                        entry.0 = entry.0.max(weight);
+                        entry.1 = entry.1.max((weight.max(0.0) - discount).next_up());
+                    }
+                }
+            }
+            // Every chosen snapshot forfeits at least its smallest
+            // difference to the relaxed slot price, in every skill order.
+            if valid {
+                priced_losses.resize(self.width, [0.0; 5]);
+                for slot in 0..5 {
+                    for &snap in &options[slot] {
+                        let shape = self.play_profile.ids[members[slot] * self.width + (snap + 1) as usize];
+                        let values = &domain.weights[&(positions[slot], shape)].2;
+                        let power = self.snap_power[members[slot] * self.width + column(snap)];
+                        let discount = ((peaks[slot] - power).next_down() * price).next_down();
+                        let start = usize::from(self.input.skill_times.len() >= 5);
+                        let loss = coefficients[slot].iter().zip(values).skip(start)
+                            .map(|(entry, &weight)| (entry.1 - (weight.max(0.0) - discount).next_up()).next_down())
+                            .fold(f64::INFINITY, f64::min).max(0.0);
+                        if loss.is_finite() {
+                            priced_losses[(snap + 1) as usize][slot] = ((loss * scale).next_down() * ceiling).next_down().max(0.0);
+                        }
+                    }
+                }
+            }
+            rank_ceiling.reserve_exact(120);
+            if valid { priced_ceiling.reserve_exact(120); }
+            for &(base, row) in orders {
+                let (mut sum, mut priced) = (base, base);
+                for slot in 0..5 {
+                    let (weight, adjusted) = coefficients[mapping[slot]][row[slot] as usize];
+                    sum = (sum + weight).next_up();
+                    priced = (priced + adjusted).next_up();
+                }
+                rank_ceiling.push((sum * scale).next_up());
+                if valid { priced_ceiling.push(((priced * scale).next_up() * ceiling).next_up()); }
+            }
+            rank_ceiling.sort_unstable_by(f64::total_cmp);
+            priced_ceiling.sort_unstable_by(f64::total_cmp);
+        }
         self.played_assignment = Some(PlayedAssignment {
             members: members.to_vec(),
             base: domain.base,
@@ -1906,15 +2132,19 @@ impl LiveCore {
             power: self.base_power,
             picks,
             maxima,
-            rank_orders,
+            domain: domain_key,
+            rank_positions: positions,
+            rank_mapping,
             rank_ceiling,
+            priced_ceiling,
+            priced_losses,
         });
         while self.played_bytes > 64 * 1024 * 1024 && self.played_domains.len() > 1 {
             let Some(old) = self.played_domain_order.pop_front() else {
                 break;
             };
             if let Some(domain) = self.played_domains.remove(&old) {
-                self.played_bytes -= domain.bytes + domain.weights.capacity() * 64;
+                self.played_bytes -= domain.bytes + domain.weights.capacity() * 80;
             }
         }
     }
@@ -2072,6 +2302,7 @@ impl Objective for LiveObjective {
         self.core
             .numeric_member_dominance(better, worse, power_delta)
     }
+    fn member_snapshot_prices(&self) -> bool { self.core.broad_play }
     fn needs_power_cap(&self) -> bool {
         self.core.input.judgements.is_none() || self.core.broad_play
     }
@@ -2350,6 +2581,10 @@ impl Objective for LiveObjective {
 
             let (lows, highs) = self.core.order_bounds(team, t.power);
             return (target.value(&lows), target.value(&highs));
+        }
+        if self.criterion == Criterion::Mean && self.core.broad_play {
+            let high = self.leaf_bound(team, t).unwrap_or_else(|| self.core.score_high(t));
+            return (self.core.score_low(t), high);
         }
         if self.criterion == Criterion::Mean && self.core.input.judgements.is_none() {
             return (self.core.score_low(t), self.core.score_high(t));
