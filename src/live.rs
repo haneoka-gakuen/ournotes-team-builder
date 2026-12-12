@@ -1753,14 +1753,18 @@ fn conversion(input: &Input, slot: &Slot, convert: &Conversion, start: i32) -> C
     }
 }
 pub(crate) fn converted_judgements(input: &Input, order: &[usize; 5], judgements: &[usize]) -> Vec<usize> {
+    converted_slot_judgements(input, &input.slots, order, judgements)
+}
+
+pub(crate) fn converted_slot_judgements(input: &Input, slots: &[Slot], order: &[usize; 5], judgements: &[usize]) -> Vec<usize> {
     let mut converted = judgements.to_vec();
-    if input.slots.iter().all(|slot| slot.convert.is_none()) {
+    if slots.iter().all(|slot| slot.convert.is_none()) {
         return converted;
     }
     let firing = firing(input);
     let mut cursor = 0;
     let mut converts: Vec<Convert> = Vec::new();
-    for slot in &input.slots {
+    for slot in slots {
         if let Some(convert) = &slot.convert {
             if convert.at_start { converts.insert(0, conversion(input, slot, convert, 0)); }
         }
@@ -1771,14 +1775,15 @@ pub(crate) fn converted_judgements(input: &Input, order: &[usize; 5], judgements
         while cursor < firing.len() && input.skill_times[firing[cursor]] <= time {
             let event = firing[cursor];
             let start = input.skill_times[event];
-            if let Some(slot) = input.slots.get(order[event]) {
+            if let Some(slot) = slots.get(order[event]) {
                 if let Some(convert) = &slot.convert {
                     if !convert.at_start { converts.insert(0, conversion(input, slot, convert, start)); }
                 }
             }
             cursor += 1;
         }
-        let after = input.times.partition_point(|&t| t <= time);
+        let mut after = first + 1;
+        while after < input.times.len() && input.times[after] == time { after += 1; }
         for target in &mut converted[first..after] {
             let mut c = 0;
             while c < converts.len() {

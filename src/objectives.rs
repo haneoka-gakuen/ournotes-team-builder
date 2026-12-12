@@ -177,6 +177,7 @@ pub struct LiveCore {
     programs: Arc<skills::ControlPrograms>,
     recovery_observed: FxHashMap<[usize; 5], bool>,
     played_trajectories: FxHashMap<[usize; 10], Arc<PlayedTrajectory>>,
+    played_grades: FxHashMap<Arc<Vec<usize>>, Arc<PlayedTrajectory>>,
     played_lives: FxHashMap<(usize, [i32; 5], bool), Arc<PlayedModel>>,
     played_models: FxHashMap<(usize, usize, [usize; 5], bool), Arc<PlayedModel>>,
     played_weights: FxHashMap<(usize, usize, usize), f64>,
@@ -661,6 +662,7 @@ impl LiveCore {
             programs,
             recovery_observed: FxHashMap::default(),
             played_trajectories: FxHashMap::default(),
+            played_grades: FxHashMap::default(),
             played_lives: FxHashMap::default(),
             played_models: FxHashMap::default(),
             played_weights: FxHashMap::default(),
@@ -1564,8 +1566,8 @@ impl LiveCore {
             self.played_weights.clear();
         }
         let domain = self.played_domains.entry(domain_key).or_insert_with(|| {
-            let mut input = self.input.clone();
-            input.slots = key
+            let input = &self.input;
+            let slots: Vec<_> = key
                 .iter()
                 .map(|&program| self.programs.slots[program].clone())
                 .collect();
@@ -1586,7 +1588,7 @@ impl LiveCore {
                 let mut trajectory_key = [0; 10];
                 let mut registered = 0;
                 for (position, &program) in key.iter().enumerate() {
-                    if input.slots[position]
+                    if slots[position]
                         .convert
                         .as_ref()
                         .is_some_and(|convert| convert.at_start)
@@ -1596,7 +1598,7 @@ impl LiveCore {
                     }
                 }
                 for (event, &position) in order.iter().enumerate() {
-                    if input.slots[position]
+                    if slots[position]
                         .convert
                         .as_ref()
                         .is_some_and(|convert| !convert.at_start)
@@ -1609,20 +1611,28 @@ impl LiveCore {
                     .played_trajectories
                     .entry(trajectory_key)
                     .or_insert_with(|| {
-                        let grades = Arc::new(live::converted_judgements(
-                            &input,
+                        let grades = live::converted_slot_judgements(
+                            input,
+                            &slots,
                             order,
                             input.judgements.as_ref().unwrap(),
-                        ));
-                        let life = live::LifeProgram::new(&input, &grades);
+                        );
+                        if let Some(known) = self.played_grades.get(&grades) {
+                            return Arc::clone(known);
+                        }
+                        let grades = Arc::new(grades);
+                        let life = live::LifeProgram::new(input, &grades);
                         self.next_trajectory += 1;
-                        Arc::new(PlayedTrajectory {
+                        let trajectory = Arc::new(PlayedTrajectory {
                             id: self.next_trajectory,
-                            grades,
+                            grades: Arc::clone(&grades),
                             life,
-                        })
+                        });
+                        if self.played_grades.len() >= 256 { self.played_grades.clear(); }
+                        self.played_grades.insert(grades, Arc::clone(&trajectory));
+                        trajectory
                     });
-                let recoveries = order.map(|position| input.slots[position].recovery);
+                let recoveries = order.map(|position| slots[position].recovery);
                 let model = self
                     .played_lives
                     .entry((trajectory.id, recoveries, relaxed))
@@ -1630,9 +1640,9 @@ impl LiveCore {
                         let life = trajectory
                             .life
                             .as_ref()
-                            .and_then(|program| program.summary(&input, recoveries))
+                            .and_then(|program| program.summary(input, recoveries))
                             .unwrap_or_else(|| {
-                                let lives = live::lives(&input, &trajectory.grades, order, &input.slots);
+                                let lives = live::lives(input, &trajectory.grades, order, &slots);
                                 live::LifeSummary {
                                     first_dead: lives.note.iter().position(|&life| life <= 0.0)
                                         .unwrap_or(input.times.len()),
@@ -1657,7 +1667,7 @@ impl LiveCore {
                                         grades: Arc::clone(&trajectory.grades),
                                         linear: {
                                             let mut linear = model::played_linear(
-                                                &input,
+                                                input,
                                                 &trajectory.grades,
                                                 &life,
                                             );
@@ -1688,7 +1698,7 @@ impl LiveCore {
                     let dead = *self.maximum_deaths.entry(model.trajectory).or_insert_with(|| {
                         let program = self.played_trajectories.values().find(|trajectory| trajectory.id == model.trajectory)
                             .and_then(|trajectory| trajectory.life.as_ref());
-                        recovery_life(&input, &model.grades, [self.max_recovery; 5], program).first_dead
+                        recovery_life(input, &model.grades, [self.max_recovery; 5], program).first_dead
                     });
                     if let Some(&time) = input.times.get(dead) { latest = Some(latest.map_or(time, |prior: i32| prior.max(time))); }
                     else { survives = true; break; }
